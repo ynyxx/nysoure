@@ -24,6 +24,7 @@ function emptyResourceFormData(): ResourceFormData {
     article: "",
     images: [],
     coverId: undefined,
+    coverIds: [],
     links: [],
     galleryImages: [],
     galleryNsfw: [],
@@ -46,6 +47,11 @@ function getInitialData(): ResourceFormData {
         article: data.article || "",
         images: data.images || [],
         coverId: data.cover_id || undefined,
+        coverIds: Array.isArray(data.cover_ids)
+          ? data.cover_ids
+          : data.cover_id
+            ? [data.cover_id]
+            : [],
         links: data.links || [],
         galleryImages: data.gallery || [],
         galleryNsfw: data.gallery_nsfw || [],
@@ -74,6 +80,7 @@ export default function Publish() {
       article: data.article,
       images: data.images,
       cover_id: data.coverId,
+      cover_ids: data.coverIds ?? (data.coverId ? [data.coverId] : []),
       links: data.links,
       gallery: data.galleryImages,
       gallery_nsfw: data.galleryNsfw,
