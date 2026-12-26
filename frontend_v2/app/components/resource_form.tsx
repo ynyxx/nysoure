@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   MdAdd,
   MdClose,
@@ -6,30 +6,65 @@ import {
   MdDelete,
   MdOutlineInfo,
 } from "react-icons/md";
-import type { CharacterParams, Tag } from "../network/models";
+import type { CharacterParams, Resource, Tag, VndbResourcePrefill } from "../network/models";
 import { network } from "../network/network";
 import { useTranslation } from "../hook/i18n";
+import { Debounce } from "../utils/debounce";
 import { ErrorAlert } from "./alert";
 import TagInput, { QuickAddTagDialog } from "./tag_input";
+import TagTemplatePanel from "./tag_template";
 import {
   ImageDropArea,
   SelectAndUploadImageButton,
   UploadClipboardImageButton,
 } from "./image_selector";
 import CharacterEditor, { FetchVndbCharactersButton } from "./character_editor";
+import { parseVndbId } from "../utils/vndb";
+
+const ALL_SECTIONS = [
+  "basic",
+  "article",
+  "tags_basic",
+  "tags_staff",
+  "tags_content",
+  "images",
+  "characters",
+] as const;
+type PrefillSection = (typeof ALL_SECTIONS)[number];
+
+const TAG_SECTIONS: PrefillSection[] = ["tags_basic", "tags_staff", "tags_content"];
+
+const SECTION_LABELS: Record<PrefillSection, string> = {
+  basic: "Basic Info",
+  article: "Article",
+  tags_basic: "Basic Tags",
+  tags_staff: "Personnel Tags",
+  tags_content: "Content Tags",
+  images: "Images",
+  characters: "Characters",
+};
+
+export interface RelationFormItem {
+  toId: number;
+  toTitle: string;
+  description: string;
+}
 
 export interface ResourceFormData {
   title: string;
   altTitles: string[];
   releaseDate?: string;
+  skipUpdateTime?: boolean;
   tags: Tag[];
   article: string;
   images: number[];
   coverId?: number;
+  coverIds?: number[];
   links: { label: string; url: string }[];
   galleryImages: number[];
   galleryNsfw: number[];
   characters: CharacterParams[];
+  relations: RelationFormItem[];
 }
 
 interface ResourceFormProps {
@@ -39,6 +74,8 @@ interface ResourceFormProps {
   title: string;
   storageKey?: string;
   canUploadCheck?: boolean;
+  excludeId?: number;
+  showSkipUpdateTimeOption?: boolean;
 }
 
 export default function ResourceForm({
@@ -48,22 +85,89 @@ export default function ResourceForm({
   title: pageTitle,
   storageKey,
   canUploadCheck = false,
+  excludeId,
+  showSkipUpdateTimeOption = false,
 }: ResourceFormProps) {
   const [title, setTitle] = useState<string>(initialData.title);
   const [altTitles, setAltTitles] = useState<string[]>(initialData.altTitles);
   const [releaseDate, setReleaseDate] = useState<string | undefined>(initialData.releaseDate);
+  const [skipUpdateTime, setSkipUpdateTime] = useState<boolean>(initialData.skipUpdateTime ?? false);
   const [tags, setTags] = useState<Tag[]>(initialData.tags);
   const [article, setArticle] = useState<string>(initialData.article);
   const [images, setImages] = useState<number[]>(initialData.images);
-  const [coverId, setCoverId] = useState<number | undefined>(initialData.coverId);
+  const [coverIds, setCoverIds] = useState<number[]>(() => {
+    const initial = (initialData.coverIds ?? (initialData.coverId ? [initialData.coverId] : []))
+      .filter((id) => initialData.images.includes(id));
+    return [...new Set(initial)];
+  });
   const [links, setLinks] = useState<{ label: string; url: string }[]>(initialData.links);
   const [galleryImages, setGalleryImages] = useState<number[]>(initialData.galleryImages);
   const [galleryNsfw, setGalleryNsfw] = useState<number[]>(initialData.galleryNsfw);
   const [characters, setCharacters] = useState<CharacterParams[]>(initialData.characters);
+  const [relations, setRelations] = useState<RelationFormItem[]>(initialData.relations ?? []);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setSubmitting] = useState(false);
+  const articleRef = useRef<HTMLTextAreaElement>(null);
+  const imageListRef = useRef<HTMLDivElement>(null);
+  const previousImageCountRef = useRef(initialData.images.length);
+
+  // VNDB import state
+  const [vnID, setVNID] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
+  const [isImporting, setImporting] = useState(false);
+  const [selectedSections, setSelectedSections] = useState<PrefillSection[]>([...ALL_SECTIONS]);
 
   const { t } = useTranslation();
+
+  const toggleSection = (section: PrefillSection) => {
+    setSelectedSections((prev) =>
+      prev.includes(section) ? prev.filter((s) => s !== section) : [...prev, section],
+    );
+  };
+
+  const handleImportFromVNDB = async () => {
+    const parsedVnID = parseVndbId(vnID);
+    if (!parsedVnID) {
+      setImportError(t("Invalid VNDB ID format"));
+      return;
+    }
+    setImportError(null);
+    setImporting(true);
+    const res = await network.getResourcePrefillFromVNDB(parsedVnID, selectedSections);
+    setImporting(false);
+    if (!res.success || !res.data) {
+      setImportError(res.message || t("Failed to fetch resource params from VNDB"));
+      return;
+    }
+    const data: VndbResourcePrefill = res.data;
+    if (selectedSections.includes("basic")) {
+      setTitle(data.title || "");
+      setAltTitles(data.alternative_titles || []);
+      setReleaseDate(data.release_date || undefined);
+      setLinks(data.links || []);
+    }
+    if (selectedSections.includes("article")) {
+      setArticle(data.article || "");
+    }
+    if (TAG_SECTIONS.some((section) => selectedSections.includes(section))) {
+      setTags((prev) => {
+        const merged = [...prev];
+        for (const newTag of data.tags || []) {
+          if (!merged.find((t) => t.id === newTag.id)) {
+            merged.push(newTag);
+          }
+        }
+        return merged;
+      });
+    }
+    if (selectedSections.includes("images")) {
+      setImages(data.images || []);
+      setCoverIds(data.cover_id ? [data.cover_id] : []);
+    }
+    if (selectedSections.includes("characters")) {
+      setCharacters(data.characters || []);
+    }
+  };
 
   // Auto-save to localStorage if storageKey is provided
   useEffect(() => {
@@ -75,12 +179,14 @@ export default function ResourceForm({
       tags,
       article,
       images,
-      cover_id: coverId,
+      cover_ids: coverIds,
+      cover_id: coverIds.length === 1 ? coverIds[0] : undefined,
       links,
       gallery: galleryImages,
       gallery_nsfw: galleryNsfw,
       characters,
       release_date: releaseDate,
+      relations,
     };
     const dataString = JSON.stringify(data);
     localStorage.setItem(storageKey, dataString);
@@ -88,7 +194,7 @@ export default function ResourceForm({
     altTitles,
     article,
     images,
-    coverId,
+    coverIds,
     tags,
     title,
     links,
@@ -96,8 +202,20 @@ export default function ResourceForm({
     galleryNsfw,
     characters,
     releaseDate,
+    relations,
     storageKey,
   ]);
+
+  useEffect(() => {
+    const previousImageCount = previousImageCountRef.current;
+    if (images.length > previousImageCount) {
+      imageListRef.current?.scrollTo({
+        top: imageListRef.current.scrollHeight,
+        behavior: "smooth",
+      });
+    }
+    previousImageCountRef.current = images.length;
+  }, [images]);
 
   const handleSubmit = async () => {
     if (isSubmitting) {
@@ -129,18 +247,22 @@ export default function ResourceForm({
     }
     setSubmitting(true);
     try {
+      const validCoverIds = coverIds.filter((id) => images.includes(id));
       await onSubmit({
         title,
         altTitles,
         releaseDate,
+        skipUpdateTime,
         tags,
         article,
         images,
-        coverId,
+        coverId: validCoverIds.length === 1 ? validCoverIds[0] : undefined,
+        coverIds: validCoverIds,
         links,
         galleryImages,
         galleryNsfw,
         characters,
+        relations,
       });
       if (storageKey) {
         localStorage.removeItem(storageKey);
@@ -158,6 +280,44 @@ export default function ResourceForm({
       }}
     >
       <div className={"p-4 bg-base-100/80 backdrop-blur-sm rounded-box mt-4 shadow mb-4"}>
+        <div className="mb-4 p-4 card bg-base-100 shadow border border-base-200">
+          <h2 className="text-sm font-bold mb-3">{t("Import from VNDB")}</h2>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 mb-3">
+            {ALL_SECTIONS.map((section) => (
+              <label
+                key={section}
+                className="flex items-center gap-1.5 cursor-pointer select-none text-sm"
+              >
+                <input
+                  type="checkbox"
+                  className="checkbox checkbox-primary checkbox-sm"
+                  checked={selectedSections.includes(section)}
+                  onChange={() => toggleSection(section)}
+                />
+                {t(SECTION_LABELS[section])}
+              </label>
+            ))}
+          </div>
+          <div className="flex flex-col gap-2 md:flex-row">
+            <input
+              type="text"
+              className="input input-sm flex-1"
+              placeholder={t("v12345 or https://vndb.org/v12345")}
+              value={vnID}
+              onChange={(e) => setVNID(e.target.value.trim())}
+            />
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={handleImportFromVNDB}
+              disabled={isImporting || selectedSections.length === 0}
+            >
+              {isImporting && <span className="loading loading-spinner loading-xs"></span>}
+              <span>{t("Import from VNDB")}</span>
+            </button>
+          </div>
+          {importError && <ErrorAlert className="mt-2" message={importError} />}
+        </div>
         <h1 className={"text-2xl font-bold my-4"}>{pageTitle}</h1>
         <div role="alert" className="alert alert-info mb-2 alert-dash">
           <MdOutlineInfo size={24} />
@@ -292,7 +452,7 @@ export default function ResourceForm({
             );
           })}
         </p>
-        <div className={"flex items-center"}>
+        <div className={"flex flex-wrap items-center gap-2"}>
           <TagInput
             onAdd={(tag) => {
               setTags((prev) => {
@@ -304,8 +464,21 @@ export default function ResourceForm({
               });
             }}
           />
-          <span className={"w-4"} />
           <QuickAddTagDialog
+            onAdded={(tags) => {
+              setTags((prev) => {
+                const newTags = [...prev];
+                for (const tag of tags) {
+                  const existingTag = newTags.find((t) => t.id === tag.id);
+                  if (!existingTag) {
+                    newTags.push(tag);
+                  }
+                }
+                return newTags;
+              });
+            }}
+          />
+          <TagTemplatePanel
             onAdded={(tags) => {
               setTags((prev) => {
                 const newTags = [...prev];
@@ -322,7 +495,52 @@ export default function ResourceForm({
         </div>
         <div className={"h-4"}></div>
         <p className={"my-1"}>{t("Description")}</p>
+        <div className="flex flex-wrap gap-2 mb-2">
+          <button
+            type="button"
+            className="btn btn-sm btn-outline"
+            onClick={() => {
+              const snippet = ":::collapse \u6807\u9898\n\u5185\u5bb9\n:::";
+              setArticle((prev) => prev + "\n" + snippet);
+            }}
+          >
+            + Collapse
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-outline"
+            onClick={() => {
+              const snippet = ":::collapse+ \u6807\u9898\n\u5185\u5bb9\n:::";
+              setArticle((prev) => prev + "\n" + snippet);
+            }}
+          >
+            + Collapse (Open)
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-outline"
+            onClick={() => {
+              const snippet =
+                ":::tab_view Tab1/Tab2/Tab3\nTab1 \u5185\u5bb9\n---\nTab2 \u5185\u5bb9\n---\nTab3 \u5185\u5bb9\n:::";
+              setArticle((prev) => prev + "\n" + snippet);
+            }}
+          >
+            + Tab View
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-outline"
+            onClick={() => {
+              const snippet =
+                ":::collapse+ \u7b80\u4ecb\n\n:::tab_view \u7ffb\u8bd1/\u539f\u6587\nTab1 \u5185\u5bb9\n---\nTab2 \u5185\u5bb9\n:::\n\n:::";
+              setArticle((prev) => prev + "\n" + snippet);
+            }}
+          >
+            + 折叠的简介
+          </button>
+        </div>
         <textarea
+          ref={articleRef}
           className="textarea w-full min-h-80 p-4"
           value={article}
           onChange={(e) => setArticle(e.target.value)}
@@ -341,11 +559,12 @@ export default function ResourceForm({
                 "Images will not be displayed automatically, you need to reference them in the description",
               )}
             </p>
-            <p>{t("You can select a cover image using the radio button in the Cover column")}</p>
+            <p>{t("You can select one or more cover candidates in the Cover column. Multiple selections pick one randomly when displaying; none uses the first image by default")}</p>
           </div>
         </div>
         <div
-          className={`rounded-box border border-base-content/5 bg-base-100 ${images.length === 0 ? "hidden" : ""}`}
+          ref={imageListRef}
+          className={`rounded-box border border-base-content/5 bg-base-100 max-h-112 overflow-y-auto ${images.length === 0 ? "hidden" : ""}`}
         >
           <table className={"table"}>
             <thead>
@@ -382,11 +601,17 @@ export default function ResourceForm({
                     </td>
                     <td>
                       <input
-                        type="radio"
-                        name="cover"
-                        className="radio radio-accent"
-                        checked={coverId === image}
-                        onChange={() => setCoverId(image)}
+                        type="checkbox"
+                        className="checkbox checkbox-accent"
+                        checked={coverIds.includes(image)}
+                        title={t("Cover candidate")}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setCoverIds((prev) => (prev.includes(image) ? prev : [...prev, image]));
+                          } else {
+                            setCoverIds((prev) => prev.filter((id) => id !== image));
+                          }
+                        }}
                       />
                     </td>
                     <td>
@@ -426,9 +651,7 @@ export default function ResourceForm({
                           const newImages = [...images];
                           newImages.splice(index, 1);
                           setImages(newImages);
-                          if (coverId === id) {
-                            setCoverId(undefined);
-                          }
+                          setCoverIds((prev) => prev.filter((coverImageId) => coverImageId !== id));
                           network.deleteImage(id);
                         }}
                       >
@@ -495,10 +718,10 @@ export default function ResourceForm({
               <div className="ml-4 my-2">
                 <FetchVndbCharactersButton
                   vnID={
-                    links
-                      .find((link) => link.label.toLowerCase() === "vndb")
-                      ?.url.split("/")
-                      .pop() ?? ""
+                    parseVndbId(
+                      links.find((link) => link.label.toLowerCase() === "vndb")
+                        ?.url ?? "",
+                    ) ?? ""
                   }
                   onFetch={(fetchedCharacters, fetchedReleaseDate) => {
                     setCharacters(fetchedCharacters);
@@ -511,6 +734,10 @@ export default function ResourceForm({
             )}
           </div>
         </div>
+        <div className={"h-4"}></div>
+        <p className={"my-1"}>{t("Related Resources")}</p>
+        <RelationEditor relations={relations} setRelations={setRelations} excludeId={excludeId} />
+        <div className={"h-4"}></div>
         {error && (
           <div role="alert" className="alert alert-error my-2 shadow">
             <svg
@@ -531,13 +758,152 @@ export default function ResourceForm({
             </span>
           </div>
         )}
-        <div className={"flex flex-row-reverse mt-4"}>
+        <div className={"flex flex-row-reverse mt-4 items-center"}>
           <button className={"btn btn-accent shadow"} onClick={handleSubmit}>
             {isSubmitting && <span className="loading loading-spinner"></span>}
             {submitButtonText}
           </button>
+          <div className="w-2"></div>
+          {showSkipUpdateTimeOption && (
+            <label className="label cursor-pointer justify-start gap-3 mb-2 rounded-box border border-base-300 px-2 py-2">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-primary checkbox-sm"
+                checked={skipUpdateTime}
+                onChange={(e) => setSkipUpdateTime(e.target.checked)}
+              />
+              <span className="text-sm">{t("Skip updating modified time")}</span>
+            </label>
+          )}
+          <div className="flex-1"></div>
         </div>
       </div>
     </ImageDropArea>
+  );
+}
+
+function RelationEditor({
+  relations,
+  setRelations,
+  excludeId,
+}: {
+  relations: RelationFormItem[];
+  setRelations: React.Dispatch<React.SetStateAction<RelationFormItem[]>>;
+  excludeId?: number;
+}) {
+  const [keyword, setKeyword] = useState("");
+  const [results, setResults] = useState<Resource[] | null>(null);
+  const [isSearching, setSearching] = useState(false);
+  const debounceRef = useRef(new Debounce(400));
+  const { t } = useTranslation();
+
+  const handleSearch = async (kw: string) => {
+    if (!kw.trim()) {
+      setResults(null);
+      return;
+    }
+    setSearching(true);
+    setResults(null);
+    const res = await network.searchResources(kw.trim(), 1);
+    setSearching(false);
+    if (res.success && res.data) {
+      setResults(res.data);
+    } else {
+      setResults([]);
+    }
+  };
+
+  useEffect(() => {
+    if (!keyword.trim()) {
+      debounceRef.current.cancel();
+      setResults(null);
+      return;
+    }
+    debounceRef.current.run(() => handleSearch(keyword));
+  }, [keyword]);
+
+  const addRelation = (r: Resource) => {
+    if (relations.find((rel) => rel.toId === r.id)) return;
+    setRelations((prev) => [...prev, { toId: r.id, toTitle: r.title, description: "" }]);
+  };
+
+  const removeRelation = (toId: number) => {
+    setRelations((prev) => prev.filter((rel) => rel.toId !== toId));
+  };
+
+  const updateDescription = (toId: number, description: string) => {
+    setRelations((prev) =>
+      prev.map((rel) => (rel.toId === toId ? { ...rel, description } : rel)),
+    );
+  };
+
+  return (
+    <div className="space-y-2">
+      {relations.length > 0 && (
+        <div className="rounded-box border border-base-200 bg-base-100 divide-y divide-base-200 overflow-hidden">
+          {relations.map((rel) => (
+            <div key={rel.toId} className="flex items-center gap-3 px-3 py-2">
+              <span className="text-xs font-medium shrink-0 whitespace-normal text-left w-48">
+                {rel.toTitle}
+              </span>
+              <input
+                type="text"
+                className="input input-sm flex-1 bg-base-200/50 border-none focus:bg-base-100"
+                placeholder={t("Description (optional)")}
+                value={rel.description}
+                onChange={(e) => updateDescription(rel.toId, e.target.value)}
+              />
+              <button
+                className="btn btn-sm btn-ghost btn-square text-error hover:bg-error/10"
+                type="button"
+                onClick={() => removeRelation(rel.toId)}
+              >
+                <MdDelete size={16} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="relative">
+        <input
+          type="text"
+          className="input input-sm w-full pr-14"
+          placeholder={t("Search resource by title")}
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+        />
+        <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+          {isSearching && <span className="loading loading-spinner loading-xs text-primary" />}
+          {keyword && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost btn-circle"
+              onClick={() => setKeyword("")}
+            >
+              <MdClose size={14} />
+            </button>
+          )}
+        </div>
+      </div>
+      {results != null && results.filter((r) => !relations.find((rel) => rel.toId === r.id) && r.id !== excludeId).length > 0 && (
+        <div className="rounded-box border border-base-200 bg-base-100 shadow-sm mt-1 max-h-60 overflow-y-auto divide-y divide-base-200">
+          {results
+            .filter((r) => !relations.find((rel) => rel.toId === r.id) && r.id !== excludeId)
+            .map((r) => (
+              <div
+                key={r.id}
+                className="flex items-center gap-2 px-3 py-2.5 hover:bg-primary/5 cursor-pointer transition-colors"
+                onClick={() => addRelation(r)}
+              >
+                <MdAdd size={16} className="shrink-0 text-primary" />
+                <span className="text-sm">{r.title}</span>
+              </div>
+            ))}
+        </div>
+      )}
+      {results != null && results.length === 0 && (
+        <p className="text-sm text-base-content/50 text-center py-3">{t("No results found")}</p>
+      )}
+    </div>
   );
 }

@@ -27,6 +27,11 @@ export interface Response<T> {
   success: boolean;
   message: string;
   data?: T;
+  status?: number;
+}
+
+export interface DownloadTokenResponse {
+  token: string;
 }
 
 export interface PageResponse<T> {
@@ -41,6 +46,7 @@ export interface Tag {
   name: string;
   description: string;
   type: string;
+  vnid: string;
   aliases: string[];
 }
 
@@ -48,18 +54,40 @@ export interface TagWithCount extends Tag {
   resources_count: number;
 }
 
+export interface TagTemplate {
+  id: number;
+  name: string;
+  content: string;
+  params: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RelationParam {
+  to_id: number;
+  description: string;
+}
+
+export interface RelationView {
+  resource: Resource;
+  description: string;
+}
+
 export interface CreateResourceParams {
   title: string;
   alternative_titles: string[];
   links: RLink[];
   release_date?: string;
+  skip_update_time?: boolean;
   tags: number[];
   article: string;
   images: number[];
   cover_id?: number;
+  cover_ids?: number[];
   gallery: number[];
   gallery_nsfw: number[];
   characters: CharacterParams[];
+  relations: RelationParam[];
 }
 
 export type CharacterRole = 'primary' | 'side';
@@ -77,6 +105,20 @@ export interface VndbInfo {
   release_date: string;
 }
 
+export interface VndbResourcePrefill {
+  title: string;
+  alternative_titles: string[];
+  links: RLink[];
+  release_date?: string;
+  tags: Tag[];
+  article: string;
+  images: number[];
+  cover_id?: number;
+  gallery: number[];
+  gallery_nsfw: number[];
+  characters: CharacterParams[];
+}
+
 export interface Image {
   id: number;
   width: number;
@@ -91,11 +133,20 @@ export interface RLink {
 export interface Resource {
   id: number;
   title: string;
+  subtitle?: string;
   created_at: string;
   release_date?: string;
   tags: Tag[];
   image?: Image;
   author: User;
+}
+
+export interface ResourceStats {
+  id: number;
+  title: string;
+  views: number;
+  downloads: number;
+  file_count: number;
 }
 
 export interface ResourceDetails {
@@ -109,12 +160,14 @@ export interface ResourceDetails {
   tags: Tag[];
   images: Image[];
   coverId?: number;
+  coverIds?: number[];
   files: RFile[];
   author: User;
   views: number;
   downloads: number;
   comments: number;
   related: Resource[];
+  relations: RelationView[];
   gallery: number[];
   galleryNsfw: number[];
   characters: CharacterParams[];
@@ -215,6 +268,7 @@ export enum RSort {
   DownloadsDesc = 5,
   ReleaseDateAsc = 6,
   ReleaseDateDesc = 7,
+  Relevance = 8,
 }
 
 export enum ActivityType {
@@ -251,6 +305,14 @@ export interface Statistics {
   total_files: number;
   start_time: number;
   storage: number;
+}
+
+export interface ServerTask {
+  id: string;
+  status: string;
+  progress: number;
+  error?: string;
+  finish_time?: string;
 }
 
 export interface Config {

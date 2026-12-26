@@ -28,20 +28,38 @@ import (
 
 const (
 	maxSearchQueryLength = 100
+	maxSearchTagCount    = 20
 )
+
+type ResourceSearchParams struct {
+	Keyword     string
+	Tags        []string
+	ReleaseFrom *time.Time
+	ReleaseTo   *time.Time
+	Page        int
+	Sort        *model.RSort
+}
+
+type RelationParam struct {
+	ToID        uint   `json:"to_id"`
+	Description string `json:"description"`
+}
 
 type ResourceParams struct {
 	Title             string            `json:"title" binding:"required"`
 	AlternativeTitles []string          `json:"alternative_titles"`
 	Links             []model.Link      `json:"links"`
 	ReleaseDate       string            `json:"release_date"`
+	SkipUpdateTime    bool              `json:"skip_update_time"`
 	Tags              []uint            `json:"tags"`
 	Article           string            `json:"article"`
 	Images            []uint            `json:"images"`
 	CoverID           *uint             `json:"cover_id"`
+	CoverIDs          []uint            `json:"cover_ids"`
 	Gallery           []uint            `json:"gallery"`
 	GalleryNsfw       []uint            `json:"gallery_nsfw"`
 	Characters        []CharacterParams `json:"characters"`
+	Relations         []RelationParam   `json:"relations"`
 }
 
 type CharacterParams struct {
@@ -50,6 +68,104 @@ type CharacterParams struct {
 	CV    string   `json:"cv"`
 	Role  string   `json:"role"`
 	Image uint     `json:"image"`
+}
+
+var allowedResourceUpdateFields = map[string]struct{}{
+	"title":              {},
+	"alternative_titles": {},
+	"links":              {},
+	"release_date":       {},
+	"tags":               {},
+	"article":            {},
+	"images":             {},
+	"cover_id":           {},
+	"cover_ids":          {},
+	"gallery":            {},
+	"gallery_nsfw":       {},
+	"characters":         {},
+	"relations":          {},
+}
+
+func normalizeResourceUpdateFields(updateFields []string) (map[string]struct{}, error) {
+	if len(updateFields) == 0 {
+		return nil, nil
+	}
+
+	fieldSet := make(map[string]struct{}, len(updateFields))
+	for _, field := range updateFields {
+		normalized := strings.TrimSpace(field)
+		if normalized == "" {
+			continue
+		}
+		if _, ok := allowedResourceUpdateFields[normalized]; !ok {
+			return nil, model.NewRequestError("Invalid update field: " + normalized)
+		}
+		fieldSet[normalized] = struct{}{}
+	}
+
+	if len(fieldSet) == 0 {
+		return nil, model.NewRequestError("update_fields cannot be empty")
+	}
+
+	return fieldSet, nil
+}
+
+func shouldUpdateResourceField(fieldSet map[string]struct{}, field string) bool {
+	if fieldSet == nil {
+		return true
+	}
+	_, ok := fieldSet[field]
+	return ok
+}
+
+func imageIDsFromModels(images []model.Image) []uint {
+	ids := make([]uint, len(images))
+	for i, image := range images {
+		ids[i] = image.ID
+	}
+	return ids
+}
+
+func filterResourceImageRefs(ids []uint, allowed []uint) []uint {
+	filtered := make([]uint, 0, len(ids))
+	for _, id := range ids {
+		if slices.Contains(allowed, id) {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
+}
+
+func normalizeResourceCoverID(coverID *uint, imageIDs []uint, strict bool) (*uint, error) {
+	if coverID == nil || *coverID == 0 {
+		return nil, nil
+	}
+	if !slices.Contains(imageIDs, *coverID) {
+		if strict {
+			return nil, model.NewRequestError("Cover ID must be one of the resource images")
+		}
+		return nil, nil
+	}
+	return coverID, nil
+}
+
+func normalizeResourceCoverIDs(coverIDs []uint, imageIDs []uint) []uint {
+	if len(coverIDs) == 0 {
+		return []uint{}
+	}
+	seen := make(map[uint]struct{}, len(coverIDs))
+	out := make([]uint, 0, len(coverIDs))
+	for _, id := range coverIDs {
+		if !slices.Contains(imageIDs, id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 func CreateResource(c ctx.Context, params *ResourceParams) (uint, error) {
@@ -112,13 +228,18 @@ func CreateResource(c ctx.Context, params *ResourceParams) (uint, error) {
 		}
 		date = &parsedDate
 	}
-	// Validate CoverID if provided
+	// Validate the legacy single CoverID if provided.
 	var coverID *uint
 	if params.CoverID != nil && *params.CoverID != 0 {
 		if !slices.Contains(params.Images, *params.CoverID) {
 			return 0, model.NewRequestError("Cover ID must be one of the resource images")
 		}
 		coverID = params.CoverID
+	}
+	// CoverIDs holds all selected candidates; one is picked at random per render.
+	coverIDs := normalizeResourceCoverIDs(params.CoverIDs, params.Images)
+	if len(coverIDs) > 0 {
+		coverID = &coverIDs[0]
 	}
 	r := model.Resource{
 		Title:             params.Title,
@@ -128,6 +249,7 @@ func CreateResource(c ctx.Context, params *ResourceParams) (uint, error) {
 		ReleaseDate:       date,
 		Images:            images,
 		CoverID:           coverID,
+		CoverIDs:          coverIDs,
 		Tags:              tags,
 		UserID:            uid,
 		Gallery:           gallery,
@@ -137,6 +259,20 @@ func CreateResource(c ctx.Context, params *ResourceParams) (uint, error) {
 	var err error
 	if r, err = dao.CreateResource(r); err != nil {
 		return 0, err
+	}
+	relations := make([]model.Relation, 0, len(params.Relations))
+	for _, rel := range params.Relations {
+		if rel.ToID == 0 || rel.ToID == r.ID {
+			continue
+		}
+		relations = append(relations, model.Relation{
+			FromID:      int64(r.ID),
+			ToID:        int64(rel.ToID),
+			Description: rel.Description,
+		})
+	}
+	if err := dao.ReplaceRelations(r.ID, relations); err != nil {
+		log.Error("ReplaceRelations error: ", err)
 	}
 	err = updateCachedTagList()
 	if err != nil {
@@ -209,16 +345,27 @@ func GetResource(id uint, c ctx.Context) (*model.ResourceDetailView, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.IsRealUser() {
-		err = dao.AddResourceViewCount(id)
-		if err != nil {
-			log.Error("AddResourceViewCount error: ", err)
-		}
-	}
 	v := r.ToDetailView()
 	if c.Host() != "" {
 		related := findRelatedResources(r, c.Host())
 		v.Related = related
+	}
+	rawRelations, relErr := dao.GetRelations(id)
+	if relErr != nil {
+		log.Error("GetRelations error: ", relErr)
+	} else {
+		relationViews := make([]model.RelationView, 0, len(rawRelations))
+		for _, rel := range rawRelations {
+			related, relErr := dao.GetResourceByID(uint(rel.ToID))
+			if relErr != nil {
+				continue
+			}
+			relationViews = append(relationViews, model.RelationView{
+				Resource:    related.ToView(),
+				Description: rel.Description,
+			})
+		}
+		v.Relations = relationViews
 	}
 	fillRatings(&v)
 
@@ -236,6 +383,17 @@ func GetResource(id uint, c ctx.Context) (*model.ResourceDetailView, error) {
 	return &v, nil
 }
 
+func AddResourceView(id uint, c ctx.Context) error {
+	if !c.IsRealUser() {
+		return nil
+	}
+	if err := dao.AddResourceViewCount(id); err != nil {
+		log.Error("AddResourceViewCount error: ", err)
+		return model.NewInternalServerError("Failed to add resource view")
+	}
+	return nil
+}
+
 func GetResourceList(page int, sort model.RSort) ([]model.ResourceView, int, error) {
 	resources, totalPages, err := dao.GetResourceList(page, pageSize, sort)
 	if err != nil {
@@ -246,6 +404,16 @@ func GetResourceList(page int, sort model.RSort) ([]model.ResourceView, int, err
 		views = append(views, r.ToView())
 	}
 	return views, totalPages, nil
+}
+
+func GetAllResourcesStats(c ctx.Context, page int, sort string) ([]model.ResourceStatsView, int, error) {
+	if c.UserPermission() != model.PermissionAdmin {
+		return nil, 0, model.NewUnAuthorizedError("You do not have permission to access this resource")
+	}
+	if page < 1 {
+		page = 1
+	}
+	return dao.GetAllResourcesStats(page, 500, sort)
 }
 
 // splitQuery splits the input query string into keywords, treating quoted substrings (single or double quotes)
@@ -330,12 +498,133 @@ func searchWithKeyword(keyword string) ([]uint, error) {
 }
 
 func SearchResource(query string, page int) ([]model.ResourceView, int, error) {
-	if len([]rune(query)) > maxSearchQueryLength {
+	return SearchResources(ResourceSearchParams{
+		Keyword: query,
+		Page:    page,
+	})
+}
+
+func SearchResources(params ResourceSearchParams) ([]model.ResourceView, int, error) {
+	keyword := strings.TrimSpace(params.Keyword)
+	tags := make([]string, 0, len(params.Tags))
+	for _, tag := range params.Tags {
+		tag = strings.TrimSpace(tag)
+		if tag != "" {
+			tags = append(tags, tag)
+		}
+	}
+	tags = utils.RemoveDuplicate(tags)
+
+	if len([]rune(keyword)) > maxSearchQueryLength {
 		return nil, 0, model.NewRequestError("Search query is too long")
 	}
+	if len(tags) > maxSearchTagCount {
+		return nil, 0, model.NewRequestError("Too many tags")
+	}
+	if params.ReleaseFrom != nil && params.ReleaseTo != nil && params.ReleaseFrom.After(*params.ReleaseTo) {
+		return nil, 0, model.NewRequestError("Invalid date range")
+	}
 
+	hasKeyword := keyword != ""
+	hasTags := len(tags) > 0
+	hasDate := params.ReleaseFrom != nil || params.ReleaseTo != nil
+	if !hasKeyword && !hasTags && !hasDate {
+		return nil, 0, model.NewRequestError("At least one search condition is required")
+	}
+
+	page := params.Page
+	if page < 1 {
+		page = 1
+	}
+
+	var ids []uint
+	hasIDs := false
+
+	if hasKeyword {
+		keywordIDs, err := searchResourceIDsByKeyword(keyword)
+		if err != nil {
+			return nil, 0, err
+		}
+		ids = keywordIDs
+		hasIDs = true
+		if len(ids) == 0 {
+			return []model.ResourceView{}, 0, nil
+		}
+	}
+
+	for _, tagName := range tags {
+		t, err := dao.GetTagByName(tagName)
+		if err != nil {
+			if model.IsNotFoundError(err) {
+				return []model.ResourceView{}, 0, nil
+			}
+			return nil, 0, err
+		}
+		if hasIDs {
+			ids, err = dao.FilterResourceIDsByTag(ids, t.ID)
+		} else {
+			ids, err = dao.GetAllResourceIDsWithTag(t.ID)
+			hasIDs = true
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(ids) == 0 {
+			return []model.ResourceView{}, 0, nil
+		}
+	}
+
+	if hasDate {
+		var err error
+		if hasIDs {
+			ids, err = dao.FilterResourceIDsByReleaseDate(ids, params.ReleaseFrom, params.ReleaseTo)
+		} else {
+			ids, err = dao.GetResourceIDsByReleaseDate(params.ReleaseFrom, params.ReleaseTo)
+			hasIDs = true
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(ids) == 0 {
+			return []model.ResourceView{}, 0, nil
+		}
+	}
+
+	if !hasIDs {
+		return []model.ResourceView{}, 0, nil
+	}
+
+	if params.Sort != nil && *params.Sort != model.RSortRelevance {
+		sortedIDs, err := dao.SortResourceIDs(ids, *params.Sort)
+		if err != nil {
+			return nil, 0, err
+		}
+		ids = sortedIDs
+	}
+
+	total := len(ids)
+	totalPages := (total + pageSize - 1) / pageSize
 	start := (page - 1) * pageSize
+	if start >= total {
+		return []model.ResourceView{}, totalPages, nil
+	}
 	end := start + pageSize
+	if end > total {
+		end = total
+	}
+
+	resourcesPage, err := dao.BatchGetResources(ids[start:end])
+	if err != nil {
+		return nil, 0, err
+	}
+	views := make([]model.ResourceView, 0, len(resourcesPage))
+	for _, r := range resourcesPage {
+		views = append(views, r.ToView())
+	}
+	return views, totalPages, nil
+}
+
+func searchResourceIDsByKeyword(query string) ([]uint, error) {
 	resources := make([]uint, 0)
 
 	checkTag := func(tag string) error {
@@ -360,20 +649,17 @@ func SearchResource(query string, page int) ([]model.ResourceView, int, error) {
 		return nil
 	}
 
-	// check tag
 	if err := checkTag(query); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
-	// check tag after removing spaces
 	trimmed := utils.RemoveSpaces(query)
 	if trimmed != query {
 		if err := checkTag(trimmed); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 	}
 
-	// split query to search
 	keywords := splitQuery(query)
 	var temp []uint
 	haveTag := false
@@ -381,7 +667,7 @@ func SearchResource(query string, page int) ([]model.ResourceView, int, error) {
 		if len([]rune(keyword)) <= maxTagLength {
 			exists, err := dao.ExistsTag(keyword)
 			if err != nil {
-				return nil, 0, err
+				return nil, err
 			}
 			if exists {
 				haveTag = true
@@ -400,7 +686,7 @@ func SearchResource(query string, page int) ([]model.ResourceView, int, error) {
 
 			res, err := searchWithKeyword(keyword)
 			if err != nil {
-				return nil, 0, err
+				return nil, err
 			}
 			if len(res) == 0 && search.IsStopWord(keyword) {
 				continue
@@ -409,51 +695,18 @@ func SearchResource(query string, page int) ([]model.ResourceView, int, error) {
 				temp = utils.RemoveDuplicate(res)
 				first = false
 			} else {
-				temp1 := make([]uint, 0)
-				for _, id := range temp {
-					for _, id2 := range res {
-						if id == id2 {
-							temp1 = append(temp1, id)
-							break
-						}
-					}
-				}
-				temp = temp1
+				temp = utils.IntersectPreserveOrder(temp, res)
 			}
 		}
 	} else {
 		res, err := searchWithKeyword(query)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		temp = res
 	}
 	resources = append(resources, temp...)
-	resources = utils.RemoveDuplicate(resources)
-
-	if start >= len(resources) {
-		return []model.ResourceView{}, 0, nil
-	}
-
-	total := len(resources)
-	totalPages := (total + pageSize - 1) / pageSize
-	if start >= total {
-		return []model.ResourceView{}, totalPages, nil
-	}
-	if end > total {
-		end = total
-	}
-	idsPage := resources[start:end]
-
-	resourcesPage, err := dao.BatchGetResources(idsPage)
-	if err != nil {
-		return nil, 0, err
-	}
-	var views []model.ResourceView
-	for _, r := range resourcesPage {
-		views = append(views, r.ToView())
-	}
-	return views, totalPages, nil
+	return utils.RemoveDuplicate(resources), nil
 }
 
 func DeleteResource(c ctx.Context, id uint) error {
@@ -488,13 +741,13 @@ func DeleteResource(c ctx.Context, id uint) error {
 	return nil
 }
 
-func GetResourcesWithTag(tag string, page int) ([]model.ResourceView, int, error) {
+func GetResourcesWithTag(tag string, page int, sort model.RSort) ([]model.ResourceView, int, error) {
 	t, err := dao.GetTagByName(tag)
 	if err != nil {
 		return nil, 0, err
 	}
 	tagID := t.ID
-	resources, totalPages, err := dao.GetResourceByTag(tagID, page, pageSize)
+	resources, totalPages, err := dao.GetResourceByTag(tagID, page, pageSize, sort)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -517,7 +770,7 @@ func GetResourcesWithUser(username string, page int) ([]model.ResourceView, int,
 	return views, totalPages, nil
 }
 
-func UpdateResource(c ctx.Context, rid uint, params *ResourceParams) error {
+func UpdateResource(c ctx.Context, rid uint, params *ResourceParams, updateFields []string) error {
 	uid := c.MustUserID()
 	canUpload := c.UserPermission() >= model.PermissionUploader
 	r, err := dao.GetResourceByID(rid)
@@ -527,87 +780,173 @@ func UpdateResource(c ctx.Context, rid uint, params *ResourceParams) error {
 	if r.UserID != uid && !canUpload {
 		return model.NewUnAuthorizedError("You have not permission to edit this resource")
 	}
+	fieldSet, err := normalizeResourceUpdateFields(updateFields)
+	if err != nil {
+		return err
+	}
+	updateTitle := shouldUpdateResourceField(fieldSet, "title")
+	updateAlternativeTitles := shouldUpdateResourceField(fieldSet, "alternative_titles")
+	updateLinks := shouldUpdateResourceField(fieldSet, "links")
+	updateReleaseDate := shouldUpdateResourceField(fieldSet, "release_date")
+	updateTags := shouldUpdateResourceField(fieldSet, "tags")
+	updateArticle := shouldUpdateResourceField(fieldSet, "article")
+	updateImages := shouldUpdateResourceField(fieldSet, "images")
+	updateCover := shouldUpdateResourceField(fieldSet, "cover_id")
+	updateCoverIDs := shouldUpdateResourceField(fieldSet, "cover_ids")
+	updateGallery := shouldUpdateResourceField(fieldSet, "gallery")
+	updateGalleryNsfw := shouldUpdateResourceField(fieldSet, "gallery_nsfw")
+	updateCharacters := shouldUpdateResourceField(fieldSet, "characters")
+	updateRelations := shouldUpdateResourceField(fieldSet, "relations")
 
-	gallery := make([]uint, 0, len(params.Gallery))
-	for _, id := range params.Gallery {
-		if slices.Contains(params.Images, id) {
-			gallery = append(gallery, id)
-		}
-	}
-	nsfw := make([]uint, 0, len(params.GalleryNsfw))
-	for _, id := range params.GalleryNsfw {
-		if slices.Contains(gallery, id) {
-			nsfw = append(nsfw, id)
-		}
-	}
-	characters := make([]model.Character, len(params.Characters))
-	for i, c := range params.Characters {
-		role := c.Role
-		if role == "" {
-			role = "primary"
-		}
-		var imageID *uint
-		if c.Image != 0 {
-			imageID = &c.Image
-		}
-		characters[i] = model.Character{
-			Name:    c.Name,
-			Alias:   c.Alias,
-			CV:      c.CV,
-			Role:    role,
-			ImageID: imageID,
-		}
+	effectiveImageIDs := imageIDsFromModels(r.Images)
+	if updateImages {
+		effectiveImageIDs = append([]uint(nil), params.Images...)
 	}
 
-	var date *time.Time
-	if params.ReleaseDate != "" {
-		parsedDate, err := time.Parse("2006-01-02", params.ReleaseDate)
-		if err != nil {
-			return model.NewRequestError("Invalid release date format, expected YYYY-MM-DD")
+	effectiveGallerySource := r.Gallery
+	if updateGallery {
+		effectiveGallerySource = params.Gallery
+	}
+	gallery := filterResourceImageRefs(effectiveGallerySource, effectiveImageIDs)
+
+	effectiveGalleryNsfwSource := r.GalleryNsfw
+	if updateGalleryNsfw {
+		effectiveGalleryNsfwSource = params.GalleryNsfw
+	}
+	nsfw := filterResourceImageRefs(effectiveGalleryNsfwSource, gallery)
+
+	coverSource := r.CoverID
+	if updateCover {
+		coverSource = params.CoverID
+	}
+	coverID, err := normalizeResourceCoverID(coverSource, effectiveImageIDs, updateCover || fieldSet == nil)
+	if err != nil {
+		return err
+	}
+	coverIDs := normalizeResourceCoverIDs(r.CoverIDs, effectiveImageIDs)
+	if updateCoverIDs && (fieldSet != nil || params.CoverIDs != nil) {
+		// The candidate list is authoritative when supplied, including an
+		// explicitly empty list (which clears all covers). A nil slice on a
+		// full update comes from an older client that only knows cover_id.
+		coverIDs = normalizeResourceCoverIDs(params.CoverIDs, effectiveImageIDs)
+		if len(coverIDs) > 0 {
+			coverID = &coverIDs[0]
+		} else {
+			coverID = nil
 		}
-		date = &parsedDate
+	} else if updateCover {
+		// Backward compatibility for older clients that only know cover_id:
+		// an explicitly supplied single cover replaces the candidate list.
+		coverIDs = []uint{}
+	} else if len(coverIDs) > 0 {
+		// Keep the legacy CoverID column in sync for older consumers.
+		coverID = &coverIDs[0]
 	}
 
-	// Validate CoverID if provided
-	var coverID *uint
-	if params.CoverID != nil && *params.CoverID != 0 {
-		if !slices.Contains(params.Images, *params.CoverID) {
-			return model.NewRequestError("Cover ID must be one of the resource images")
+	characters := r.Characters
+	if updateCharacters {
+		characters = make([]model.Character, len(params.Characters))
+		for i, c := range params.Characters {
+			role := c.Role
+			if role == "" {
+				role = "primary"
+			}
+			var imageID *uint
+			if c.Image != 0 {
+				imageID = &c.Image
+			}
+			characters[i] = model.Character{
+				Name:    c.Name,
+				Alias:   c.Alias,
+				CV:      c.CV,
+				Role:    role,
+				ImageID: imageID,
+			}
 		}
-		coverID = params.CoverID
 	}
 
-	r.Title = params.Title
-	r.AlternativeTitles = params.AlternativeTitles
-	r.Article = params.Article
-	r.Links = params.Links
-	r.ReleaseDate = date
-	r.CoverID = coverID
-	r.Gallery = gallery
-	r.GalleryNsfw = nsfw
-	r.Characters = characters
+	date := r.ReleaseDate
+	if updateReleaseDate {
+		date = nil
+		if params.ReleaseDate != "" {
+			parsedDate, err := time.Parse("2006-01-02", params.ReleaseDate)
+			if err != nil {
+				return model.NewRequestError("Invalid release date format, expected YYYY-MM-DD")
+			}
+			date = &parsedDate
+		}
+	}
 
-	images := make([]model.Image, len(params.Images))
-	for i, id := range params.Images {
-		images[i] = model.Image{
-			Model: gorm.Model{
-				ID: id,
-			},
-		}
+	if updateTitle {
+		r.Title = params.Title
 	}
-	tags := make([]model.Tag, len(params.Tags))
-	for i, id := range params.Tags {
-		tags[i] = model.Tag{
-			Model: gorm.Model{
-				ID: id,
-			},
-		}
+	if updateAlternativeTitles {
+		r.AlternativeTitles = params.AlternativeTitles
 	}
-	r.Images = images
-	r.Tags = tags
-	if err := dao.UpdateResource(r); err != nil {
+	if updateArticle {
+		r.Article = params.Article
+	}
+	if updateLinks {
+		r.Links = params.Links
+	}
+	if updateReleaseDate {
+		r.ReleaseDate = date
+	}
+	if updateCover || updateCoverIDs || updateImages {
+		r.CoverID = coverID
+		r.CoverIDs = coverIDs
+	}
+	if updateGallery || updateImages {
+		r.Gallery = gallery
+	}
+	if updateGalleryNsfw || updateGallery || updateImages {
+		r.GalleryNsfw = nsfw
+	}
+	if updateCharacters {
+		r.Characters = characters
+	}
+
+	if updateImages {
+		images := make([]model.Image, len(params.Images))
+		for i, id := range params.Images {
+			images[i] = model.Image{
+				Model: gorm.Model{
+					ID: id,
+				},
+			}
+		}
+		r.Images = images
+	}
+	if updateTags {
+		tags := make([]model.Tag, len(params.Tags))
+		for i, id := range params.Tags {
+			tags[i] = model.Tag{
+				Model: gorm.Model{
+					ID: id,
+				},
+			}
+		}
+		r.Tags = tags
+	}
+	if err := dao.UpdateResource(r, params.SkipUpdateTime); err != nil {
 		log.Error("UpdateResource error: ", err)
 		return model.NewInternalServerError("Failed to update resource")
+	}
+	if updateRelations {
+		relations := make([]model.Relation, 0, len(params.Relations))
+		for _, rel := range params.Relations {
+			if rel.ToID == 0 || rel.ToID == rid {
+				continue
+			}
+			relations = append(relations, model.Relation{
+				FromID:      int64(rid),
+				ToID:        int64(rel.ToID),
+				Description: rel.Description,
+			})
+		}
+		if err := dao.ReplaceRelations(rid, relations); err != nil {
+			log.Error("ReplaceRelations error: ", err)
+		}
 	}
 	err = updateCachedTagList()
 	if err != nil {
@@ -662,6 +1001,9 @@ func RandomCover() (uint, error) {
 			return v.Images[0].ID, nil
 		}
 	}
+	if lastSuccessCover == 0 {
+		return 0, model.NewNotFoundError("No cover found")
+	}
 	return lastSuccessCover, nil
 }
 
@@ -676,128 +1018,6 @@ func GetPinnedResources() ([]model.ResourceView, error) {
 		views = append(views, r.ToView())
 	}
 	return views, nil
-}
-
-func GetCharactersFromVndb(vnID string, c ctx.Context) ([]CharacterParams, error) {
-	if c.UserPermission() < model.PermissionUploader {
-		return nil, model.NewUnAuthorizedError("You have not permission to fetch characters from VNDB")
-	}
-
-	client := http.Client{}
-	jsonStr := fmt.Sprintf(`
-	{
-		"filters": ["id", "=", "%s"],
-		"fields": "va.character.name, va.staff.name, va.staff.original, va.character.original, va.character.image.url, va.character.vns.role"
-	}
-	`, vnID)
-	jsonStr = strings.TrimSpace(jsonStr)
-	reader := strings.NewReader(jsonStr)
-	resp, err := client.Post("https://api.vndb.org/kana/vn", "application/json", reader)
-	if err != nil {
-		return nil, model.NewInternalServerError("Failed to fetch data from VNDB")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, model.NewInternalServerError("Failed to fetch data from VNDB")
-	}
-	// 定义 VNDB API 响应结构
-	type VndbResponse struct {
-		Results []struct {
-			ID string `json:"id"`
-			VA []struct {
-				Character struct {
-					ID       string `json:"id"`
-					Name     string `json:"name"`
-					Original string `json:"original"`
-					Image    struct {
-						URL string `json:"url"`
-					} `json:"image"`
-					VNS []struct {
-						ID   string `json:"id"`
-						Role string `json:"role"`
-					} `json:"vns"`
-				} `json:"character"`
-				Staff struct {
-					ID       string `json:"id"`
-					Name     string `json:"name"`
-					Original string `json:"original"`
-				} `json:"staff"`
-			} `json:"va"`
-		} `json:"results"`
-	}
-
-	// 解析响应
-	var vndbResp VndbResponse
-	if err := json.NewDecoder(resp.Body).Decode(&vndbResp); err != nil {
-		return nil, model.NewInternalServerError("Failed to parse VNDB response")
-	}
-
-	if len(vndbResp.Results) == 0 {
-		return []CharacterParams{}, nil
-	}
-
-	result := vndbResp.Results[0]
-	var characters []CharacterParams
-	processedCharacters := make(map[string]bool) // 避免重复角色
-
-	// 遍历声优信息
-	for _, va := range result.VA {
-		role := "Unknown"
-		for _, vn := range va.Character.VNS {
-			if vn.ID == vnID {
-				role = vn.Role
-				break
-			}
-		}
-
-		if role != "primary" && role != "side" && role != "main" {
-			continue
-		}
-
-		// 避免重复角色
-		if processedCharacters[va.Character.ID] {
-			continue
-		}
-		processedCharacters[va.Character.ID] = true
-
-		// 优先使用 original 字段作为角色名，如果没有则使用 name
-		characterName := strings.ReplaceAll(va.Character.Original, " ", "")
-		if characterName == "" {
-			characterName = va.Character.Name
-		}
-		if characterName == "" {
-			continue // 跳过没有名字的角色
-		}
-
-		// 使用 original 字段作为声优名，如果没有则使用 name
-		cvName := strings.ReplaceAll(va.Staff.Original, " ", "")
-		if cvName == "" {
-			cvName = va.Staff.Name
-		}
-
-		character := CharacterParams{
-			Name:  characterName,
-			Alias: []string{},
-			CV:    cvName,
-			Role:  role,
-			Image: 0, // 默认值，下面会下载图片
-		}
-
-		// 下载并保存角色图片
-		if va.Character.Image.URL != "" {
-			imageID, err := downloadAndCreateImage(va.Character.Image.URL)
-			if err != nil {
-				log.Error("Failed to download character image:", err)
-				// 继续处理，即使图片下载失败
-			} else {
-				character.Image = imageID
-			}
-		}
-
-		characters = append(characters, character)
-	}
-
-	return characters, nil
 }
 
 // downloadAndCreateImage 下载图片并使用 CreateImage 保存
@@ -829,8 +1049,6 @@ func downloadAndCreateImage(imageURL string) (uint, error) {
 		return 0, fmt.Errorf("image too large")
 	}
 
-	// 使用系统用户ID (假设为1) 创建图片
-	// 注意：这里使用系统账户，实际使用时可能需要调整
 	// 创建一个临时的fake context用于内部调用
 	fakeCtx := ctx.NewFakeContext(1, model.PermissionUploader, time.Time{})
 	imageID, err := CreateImage(fakeCtx, "127.0.0.1", imageData)
@@ -839,42 +1057,6 @@ func downloadAndCreateImage(imageURL string) (uint, error) {
 	}
 
 	return imageID, nil
-}
-
-func GetReleaseDateFromVndb(vnID string) (string, error) {
-	client := http.Client{}
-	jsonStr := fmt.Sprintf(`
-	{
-		"filters": ["id", "=", "%s"],
-		"fields": "released"
-	}
-	`, vnID)
-	jsonStr = strings.TrimSpace(jsonStr)
-	reader := strings.NewReader(jsonStr)
-	resp, err := client.Post("https://api.vndb.org/kana/vn", "application/json", reader)
-	if err != nil {
-		return "", model.NewInternalServerError("Failed to fetch data from VNDB")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", model.NewInternalServerError("Failed to fetch data from VNDB")
-	}
-	// 定义 VNDB API 响应结构
-	type VndbResponse struct {
-		Results []struct {
-			Released string `json:"released"`
-		} `json:"results"`
-	}
-	// 解析响应
-	var vndbResp VndbResponse
-	if err := json.NewDecoder(resp.Body).Decode(&vndbResp); err != nil {
-		return "", model.NewInternalServerError("Failed to parse VNDB response")
-	}
-	if len(vndbResp.Results) == 0 {
-		return "", nil
-	}
-	released := vndbResp.Results[0].Released
-	return released, nil
 }
 
 // UpdateCharacterImage 更新角色的图片ID
@@ -986,63 +1168,6 @@ func UpdateResourceImage(c ctx.Context, resourceID, oldImageID, newImageID uint)
 	return dao.UpdateResourceImage(resourceID, oldImageID, newImageID)
 }
 
-func getVNDBRating(vnID string) (int, error) {
-	client := http.Client{}
-	jsonStr := fmt.Sprintf(`
-	{
-		"filters": ["id", "=", "%s"],
-		"fields": "rating"
-	}
-	`, vnID)
-	jsonStr = strings.TrimSpace(jsonStr)
-	reader := strings.NewReader(jsonStr)
-	resp, err := client.Post("https://api.vndb.org/kana/vn", "application/json", reader)
-	if err != nil {
-		return 0, model.NewInternalServerError("Failed to fetch data from VNDB")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, model.NewInternalServerError("Failed to fetch data from VNDB")
-	}
-	type VndbResponse struct {
-		Results []struct {
-			Rating float32 `json:"rating"`
-		} `json:"results"`
-	}
-	var vndbResp VndbResponse
-	if err := json.NewDecoder(resp.Body).Decode(&vndbResp); err != nil {
-		return 0, model.NewInternalServerError("Failed to parse VNDB response: " + err.Error())
-	}
-	if len(vndbResp.Results) == 0 {
-		return 0, nil
-	}
-	rating := vndbResp.Results[0].Rating
-	return int(math.Round(float64(rating))), nil
-}
-
-func getVNDBRatingWithCache(vnID string) (int, error) {
-	cacheKey := fmt.Sprintf("vndb_rating_%s", vnID)
-	ratingStr, err := cache.Get(cacheKey)
-	if err != nil && !errors.Is(err, cache.ErrNotFound) {
-		return 0, err
-	} else if errors.Is(err, cache.ErrNotFound) {
-		rating, err := getVNDBRating(vnID)
-		if err != nil {
-			return 0, err
-		}
-		err = cache.Set(cacheKey, strconv.Itoa(rating), 24*time.Hour)
-		if err != nil {
-			log.Error("Failed to set VNDB rating cache: ", err)
-		}
-		return rating, nil
-	}
-	rating, err := strconv.Atoi(ratingStr)
-	if err != nil {
-		return 0, model.NewInternalServerError("Failed to parse VNDB rating")
-	}
-	return rating, nil
-}
-
 func getSteamRating(steamID string) (int, error) {
 	client := http.Client{}
 	url := fmt.Sprintf("https://store.steampowered.com/appreviews/%s?json=1&language=all&purchase_type=all&cursor=*&num_per_page=0", steamID)
@@ -1125,26 +1250,36 @@ func fillRatings(resource *model.ResourceDetailView) {
 }
 
 func removeNsfwImages(r *model.ResourceDetailView) {
-	if len(r.GalleryNsfw) == 0 || len(r.Gallery) < len(r.GalleryNsfw) || len(r.Images) < len(r.GalleryNsfw) {
+	if len(r.GalleryNsfw) == 0 {
 		return
 	}
 	nsfwImageIDs := make(map[uint]struct{}, len(r.GalleryNsfw))
 	for _, id := range r.GalleryNsfw {
 		nsfwImageIDs[id] = struct{}{}
 	}
-	newGalleryIDs := make([]uint, 0, len(r.Gallery)-len(r.GalleryNsfw))
+	newGalleryIDs := make([]uint, 0, len(r.Gallery))
 	for _, id := range r.Gallery {
-		if _, ok := nsfwImageIDs[id]; ok {
-			continue
+		if _, masked := nsfwImageIDs[id]; !masked {
+			newGalleryIDs = append(newGalleryIDs, id)
 		}
-		newGalleryIDs = append(newGalleryIDs, id)
 	}
-	newImages := make([]model.ImageView, 0, len(r.Images)-len(r.GalleryNsfw))
+	newImages := make([]model.ImageView, 0, len(r.Images))
 	for _, i := range r.Images {
-		if _, ok := nsfwImageIDs[i.ID]; ok {
-			continue
+		if _, masked := nsfwImageIDs[i.ID]; !masked {
+			newImages = append(newImages, i)
 		}
-		newImages = append(newImages, i)
+	}
+	newCovers := make([]uint, 0, len(r.CoverIDs))
+	for _, id := range r.CoverIDs {
+		if _, masked := nsfwImageIDs[id]; !masked {
+			newCovers = append(newCovers, id)
+		}
+	}
+	r.CoverIDs = newCovers
+	if r.CoverID != nil {
+		if _, masked := nsfwImageIDs[*r.CoverID]; masked {
+			r.CoverID = nil
+		}
 	}
 	r.Images = newImages
 	r.Gallery = newGalleryIDs
