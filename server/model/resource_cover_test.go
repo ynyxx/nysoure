@@ -15,7 +15,15 @@ func coverTestImages(ids ...uint) []Image {
 	return images
 }
 
-func uintPointer(v uint) *uint { return &v }
+func coverTestImageIDs(images []ImageView) []uint {
+	ids := make([]uint, len(images))
+	for i, image := range images {
+		ids[i] = image.ID
+	}
+	return ids
+}
+
+func coverUintPointer(v uint) *uint { return &v }
 
 func TestValidCoverCandidateIDsNormalizesAndFallsBack(t *testing.T) {
 	tests := []struct {
@@ -27,7 +35,7 @@ func TestValidCoverCandidateIDsNormalizesAndFallsBack(t *testing.T) {
 			name: "valid candidates are deduplicated and kept in selection order",
 			resource: Resource{
 				Images:   coverTestImages(1, 2, 3),
-				CoverID:  uintPointer(3),
+				CoverID:  coverUintPointer(3),
 				CoverIDs: []uint{2, 99, 1, 2},
 			},
 			want: []uint{2, 1},
@@ -36,7 +44,7 @@ func TestValidCoverCandidateIDsNormalizesAndFallsBack(t *testing.T) {
 			name: "legacy single cover still works",
 			resource: Resource{
 				Images:  coverTestImages(1, 2),
-				CoverID: uintPointer(2),
+				CoverID: coverUintPointer(2),
 			},
 			want: []uint{2},
 		},
@@ -44,12 +52,12 @@ func TestValidCoverCandidateIDsNormalizesAndFallsBack(t *testing.T) {
 			name: "stale legacy cover is ignored",
 			resource: Resource{
 				Images:  coverTestImages(1, 2),
-				CoverID: uintPointer(99),
+				CoverID: coverUintPointer(99),
 			},
 			want: []uint{},
 		},
 		{
-			name: "no explicit cover uses implicit first-image fallback only on cards",
+			name: "no explicit cover has no candidates",
 			resource: Resource{
 				Images: coverTestImages(7, 8),
 			},
@@ -70,73 +78,70 @@ func TestValidCoverCandidateIDsNormalizesAndFallsBack(t *testing.T) {
 	}
 }
 
-func TestResourceToViewPicksRandomCandidateAndFallsBack(t *testing.T) {
+func TestResourceToViewReturnsCandidatesWithoutRandomizing(t *testing.T) {
 	resource := Resource{
 		Images:   coverTestImages(1, 2, 3),
-		CoverID:  uintPointer(3),
-		CoverIDs: []uint{1, 2},
+		CoverID:  coverUintPointer(3),
+		CoverIDs: []uint{1, 2, 99},
 	}
-	seen := map[uint]int{}
-	for i := 0; i < 200; i++ {
-		view := resource.ToView()
-		if view.Image == nil {
-			t.Fatal("ToView returned no image")
-		}
-		if view.Image.ID != 1 && view.Image.ID != 2 {
-			t.Fatalf("ToView selected %d, outside candidates [1 2]", view.Image.ID)
-		}
-		seen[view.Image.ID]++
+	first := resource.ToView()
+	if first.Image == nil || first.Image.ID != 1 {
+		t.Fatalf("ToView image = %v, want deterministic first candidate 1", first.Image)
 	}
-	if seen[1] == 0 || seen[2] == 0 {
-		t.Fatalf("ToView did not randomize among candidates: counts=%v", seen)
+	if got, want := coverTestImageIDs(first.CoverImages), []uint{1, 2}; !slices.Equal(got, want) {
+		t.Fatalf("ToView cover candidates = %v, want %v", got, want)
+	}
+	for i := 0; i < 20; i++ {
+		again := resource.ToView()
+		if again.Image == nil || again.Image.ID != first.Image.ID {
+			t.Fatalf("ToView changed between calls: first=%d again=%v", first.Image.ID, again.Image)
+		}
+		if got, want := coverTestImageIDs(again.CoverImages), []uint{1, 2}; !slices.Equal(got, want) {
+			t.Fatalf("ToView candidates changed between calls: %v", got)
+		}
 	}
 
-	legacy := Resource{Images: coverTestImages(1, 2, 3), CoverID: uintPointer(3)}
-	for i := 0; i < 20; i++ {
-		if view := legacy.ToView(); view.Image == nil || view.Image.ID != 3 {
-			t.Fatalf("legacy ToView picked %v, want cover 3", view.Image)
-		}
+	legacy := Resource{Images: coverTestImages(1, 2, 3), CoverID: coverUintPointer(3)}
+	legacyView := legacy.ToView()
+	if legacyView.Image == nil || legacyView.Image.ID != 3 || !slices.Equal(coverTestImageIDs(legacyView.CoverImages), []uint{3}) {
+		t.Fatalf("legacy ToView got image=%v candidates=%v", legacyView.Image, coverTestImageIDs(legacyView.CoverImages))
 	}
 
 	fallback := Resource{Images: coverTestImages(7, 8)}
-	if view := fallback.ToView(); view.Image == nil || view.Image.ID != 7 {
-		t.Fatalf("fallback ToView picked %v, want first image 7", view.Image)
+	fallbackView := fallback.ToView()
+	if fallbackView.Image == nil || fallbackView.Image.ID != 7 || !slices.Equal(coverTestImageIDs(fallbackView.CoverImages), []uint{7}) {
+		t.Fatalf("fallback ToView got image=%v candidates=%v", fallbackView.Image, coverTestImageIDs(fallbackView.CoverImages))
 	}
 
 	empty := Resource{}
-	if view := empty.ToView(); view.Image != nil {
-		t.Fatalf("empty ToView returned image %v, want nil", view.Image)
+	emptyView := empty.ToView()
+	if emptyView.Image != nil || len(emptyView.CoverImages) != 0 {
+		t.Fatalf("empty ToView got image=%v candidates=%v", emptyView.Image, emptyView.CoverImages)
 	}
 }
 
-func TestResourceToDetailViewPicksRandomCandidateAndExposesChoices(t *testing.T) {
+func TestResourceToDetailViewIsDeterministic(t *testing.T) {
 	resource := Resource{
 		Images:   coverTestImages(1, 2, 3),
-		CoverID:  uintPointer(3),
+		CoverID:  coverUintPointer(3),
 		CoverIDs: []uint{1, 3, 99, 1},
 	}
-	seen := map[uint]int{}
-	for i := 0; i < 120; i++ {
-		view := resource.ToDetailView()
-		if !slices.Equal(view.CoverIDs, []uint{1, 3}) {
-			t.Fatalf("ToDetailView CoverIDs = %v, want [1 3]", view.CoverIDs)
-		}
-		if view.CoverID == nil {
-			t.Fatal("ToDetailView returned nil cover ID")
-		}
-		if *view.CoverID != 1 && *view.CoverID != 3 {
-			t.Fatalf("ToDetailView selected %d, outside candidates [1 3]", *view.CoverID)
-		}
-		seen[*view.CoverID]++
+	view := resource.ToDetailView()
+	if !slices.Equal(view.CoverIDs, []uint{1, 3}) {
+		t.Fatalf("ToDetailView CoverIDs = %v, want [1 3]", view.CoverIDs)
 	}
-	if seen[1] == 0 || seen[3] == 0 {
-		t.Fatalf("ToDetailView did not randomize among candidates: counts=%v", seen)
+	if view.CoverID == nil || *view.CoverID != 3 {
+		t.Fatalf("ToDetailView CoverID = %v, want stored legacy cover 3", view.CoverID)
+	}
+	again := resource.ToDetailView()
+	if again.CoverID == nil || *again.CoverID != *view.CoverID {
+		t.Fatalf("ToDetailView changed between calls: first=%v again=%v", view.CoverID, again.CoverID)
 	}
 
-	legacy := Resource{Images: coverTestImages(1, 2), CoverID: uintPointer(2)}
-	view := legacy.ToDetailView()
-	if view.CoverID == nil || *view.CoverID != 2 || !slices.Equal(view.CoverIDs, []uint{2}) {
-		t.Fatalf("legacy ToDetailView got cover=%v candidates=%v", view.CoverID, view.CoverIDs)
+	legacy := Resource{Images: coverTestImages(1, 2), CoverID: coverUintPointer(2)}
+	legacyView := legacy.ToDetailView()
+	if legacyView.CoverID == nil || *legacyView.CoverID != 2 || !slices.Equal(legacyView.CoverIDs, []uint{2}) {
+		t.Fatalf("legacy ToDetailView got cover=%v candidates=%v", legacyView.CoverID, legacyView.CoverIDs)
 	}
 
 	withoutCoverResource := Resource{Images: coverTestImages(1, 2)}

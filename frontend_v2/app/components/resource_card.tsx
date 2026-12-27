@@ -4,6 +4,8 @@ import { useNavigate } from "react-router";
 import Badge from "~/components/badge.tsx";
 import React from "react";
 
+import { useRandomCover } from "~/hook/cover";
+
 export default function ResourceCard({
   resource,
   action,
@@ -12,6 +14,8 @@ export default function ResourceCard({
   action?: React.ReactNode;
 }) {
   const navigate = useNavigate();
+
+  const cover = useRandomCover(resource);
 
   let tags = resource.tags;
   if (tags.length > 10) {
@@ -32,14 +36,14 @@ export default function ResourceCard({
           "card shadow hover:shadow-md transition-shadow bg-base-100/40 backdrop-blur-xs"
         }
       >
-        {resource.image != null && (
+        {cover != null && (
           <figure>
             <img
-              src={network.getResampledImageUrl(resource.image.id)}
+              src={network.getResampledImageUrl(cover.id)}
               alt="cover"
               style={{
                 width: "100%",
-                aspectRatio: resource.image.width / resource.image.height,
+                aspectRatio: cover.width / cover.height,
               }}
             />
           </figure>

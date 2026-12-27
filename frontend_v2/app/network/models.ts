@@ -138,6 +138,7 @@ export interface Resource {
   release_date?: string;
   tags: Tag[];
   image?: Image;
+  coverImages?: Image[];
   author: User;
 }
 

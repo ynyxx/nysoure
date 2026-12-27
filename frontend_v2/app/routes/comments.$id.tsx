@@ -14,6 +14,7 @@ import { MdOutlineDelete, MdOutlineEdit } from "react-icons/md";
 import { TextArea } from "../components/input";
 import { useConfig, configFromMatches } from "../hook/config";
 import removeMd from "remove-markdown";
+import { useRandomCover } from "~/hook/cover";
 
 export async function loader({ params }: Route.LoaderArgs) {
   const id = params.id ? parseInt(params.id, 10) : 0;
@@ -149,6 +150,7 @@ export default function CommentPage({ loaderData }: Route.ComponentProps) {
 
 function ResourceCard({ resource }: { resource: Resource }) {
   const navigate = useNavigate();
+  const cover = useRandomCover(resource);
 
   let tags = resource.tags;
   if (tags.length > 10) {
@@ -166,10 +168,10 @@ function ResourceCard({ resource }: { resource: Resource }) {
         navigate(link);
       }}
     >
-      {resource.image != null && (
+      {cover != null && (
         <img
           className="object-cover w-full max-h-40 sm:w-40 md:w-44 lg:w-52 sm:max-h-64"
-          src={network.getResampledImageUrl(resource.image.id)}
+          src={network.getResampledImageUrl(cover.id)}
           alt="cover"
         />
       )}

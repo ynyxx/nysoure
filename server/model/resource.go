@@ -1,7 +1,6 @@
 package model
 
 import (
-	"math/rand"
 	"strings"
 	"time"
 
@@ -37,14 +36,15 @@ type Link struct {
 }
 
 type ResourceView struct {
-	ID          uint       `json:"id"`
-	Title       string     `json:"title"`
-	Subtitle    string     `json:"subtitle,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	ReleaseDate *time.Time `json:"release_date,omitempty"`
-	Tags        []TagView  `json:"tags"`
-	Image       *ImageView `json:"image"`
-	Author      UserView   `json:"author"`
+	ID          uint        `json:"id"`
+	Title       string      `json:"title"`
+	Subtitle    string      `json:"subtitle,omitempty"`
+	CreatedAt   time.Time   `json:"created_at"`
+	ReleaseDate *time.Time  `json:"release_date,omitempty"`
+	Tags        []TagView   `json:"tags"`
+	Image       *ImageView  `json:"image"`
+	CoverImages []ImageView `json:"coverImages"`
+	Author      UserView    `json:"author"`
 }
 
 type ResourceStatsView struct {
@@ -121,22 +121,28 @@ func (r *Resource) ValidCoverCandidateIDs() []uint {
 	return []uint{}
 }
 
-func (r *Resource) pickCoverImage() *ImageView {
-	candidates := r.ValidCoverCandidateIDs()
-	if len(candidates) > 0 {
-		chosen := candidates[rand.Intn(len(candidates))]
-		for _, img := range r.Images {
-			if img.ID == chosen {
-				v := img.ToView()
-				return &v
-			}
+// coverImages returns every valid cover candidate for frontend-side random
+// selection. Legacy single covers are a single candidate, and resources with
+// no explicit cover fall back to their first attached image.
+func (r *Resource) coverImages() []ImageView {
+	candidateIDs := r.ValidCoverCandidateIDs()
+	if len(candidateIDs) == 0 {
+		if len(r.Images) == 0 {
+			return []ImageView{}
+		}
+		return []ImageView{r.Images[0].ToView()}
+	}
+	imagesByID := make(map[uint]Image, len(r.Images))
+	for _, img := range r.Images {
+		imagesByID[img.ID] = img
+	}
+	out := make([]ImageView, 0, len(candidateIDs))
+	for _, id := range candidateIDs {
+		if img, ok := imagesByID[id]; ok {
+			out = append(out, img.ToView())
 		}
 	}
-	if len(r.Images) > 0 {
-		v := r.Images[0].ToView()
-		return &v
-	}
-	return nil
+	return out
 }
 
 func (r *Resource) ToView() ResourceView {
@@ -145,7 +151,12 @@ func (r *Resource) ToView() ResourceView {
 		tags[i] = *tag.ToView()
 	}
 
-	image := r.pickCoverImage()
+	covers := r.coverImages()
+	var image *ImageView
+	if len(covers) > 0 {
+		v := covers[0]
+		image = &v
+	}
 
 	return ResourceView{
 		ID:          r.ID,
@@ -155,6 +166,7 @@ func (r *Resource) ToView() ResourceView {
 		ReleaseDate: r.ReleaseDate,
 		Tags:        tags,
 		Image:       image,
+		CoverImages: covers,
 		Author:      r.User.ToView(),
 	}
 }
@@ -186,12 +198,6 @@ func (r *Resource) ToDetailView() ResourceDetailView {
 	for i, character := range r.Characters {
 		characters[i] = *character.ToView()
 	}
-	coverCandidates := r.ValidCoverCandidateIDs()
-	var randomCoverID *uint
-	if len(coverCandidates) > 0 {
-		chosen := coverCandidates[rand.Intn(len(coverCandidates))]
-		randomCoverID = &chosen
-	}
 	return ResourceDetailView{
 		ID:                r.ID,
 		Title:             r.Title,
@@ -202,8 +208,8 @@ func (r *Resource) ToDetailView() ResourceDetailView {
 		ReleaseDate:       r.ReleaseDate,
 		Tags:              tags,
 		Images:            images,
-		CoverID:           randomCoverID,
-		CoverIDs:          coverCandidates,
+		CoverID:           r.CoverID,
+		CoverIDs:          r.ValidCoverCandidateIDs(),
 		Files:             files,
 		Author:            r.User.ToView(),
 		Views:             r.Views,
