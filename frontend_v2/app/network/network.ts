@@ -1,4 +1,5 @@
 import axios from "axios";
+import { randomizeResourceCovers } from "~/hook/cover";
 import type {
   CreateResourceParams,
   DownloadTokenResponse,
@@ -51,6 +52,7 @@ class Network {
   private async _callApi<T>(request: () => Promise<{ data: T }>): Promise<T> {
     try {
       const response = await request();
+      randomizeResourceCovers(response.data);
       return response.data;
     } catch (e: any) {
       const status = typeof e?.status === "number" ? e.status : undefined;

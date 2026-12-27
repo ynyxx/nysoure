@@ -12,7 +12,6 @@ import Markdown from "react-markdown";
 import { configFromMatches } from "~/hook/config";
 import { translationFromMatches } from "~/hook/i18n";
 import { useConfig } from "~/hook/config";
-import { useRandomCover } from "~/hook/cover";
 
 export function meta({ matches}: Route.MetaArgs) {
   const config = configFromMatches(matches);
@@ -126,7 +125,6 @@ function ActivityCard({ activity }: { activity: Activity }) {
   ];
 
   const navigate = useNavigate();
-  const cover = useRandomCover(activity.resource);
 
   let content = <></>;
 
@@ -139,11 +137,11 @@ function ActivityCard({ activity }: { activity: Activity }) {
         <div className={"font-bold my-4 break-all"}>
           {activity.resource?.title}
         </div>
-        {cover && activity.resource && (
+        {activity.resource?.image && (
           <div>
             <img
               className={"object-contain max-h-52 mt-2 rounded-lg"}
-              src={network.getResampledImageUrl(cover.id)}
+              src={network.getResampledImageUrl(activity.resource.image.id)}
               alt={activity.resource.title}
             />
           </div>

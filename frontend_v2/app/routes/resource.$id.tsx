@@ -30,7 +30,6 @@ import Pagination from "~/components/pagination";
 import { useSetBackground } from "~/components/background";
 import { ValidateHtml } from "~/utils/html";
 import { removeMarkdown } from "~/utils/markdown";
-import { useRandomCover } from "~/hook/cover";
 
 export function meta({ loaderData, matches }: Route.MetaArgs) {
   const config = configFromMatches(matches);
@@ -1109,16 +1108,15 @@ function RelatedResourceCard({
   r: Resource;
   content?: string;
 }) {
-  const cover = useRandomCover(r);
   return (
     <NavLink
       to={"/resources/" + r.id}
       className="group mr-3 mb-5 inline-flex w-32 max-w-full shrink-0 flex-col align-top break-normal text-base-content no-underline hover:no-underline sm:w-48"
     >
       <span className="relative block aspect-3/4 overflow-hidden rounded-lg bg-base-200 shadow-sm transition-shadow group-hover:shadow-md">
-        {cover != null && (
+        {r.image != null && (
           <img
-            src={network.getResampledImageUrl(cover.id)}
+            src={network.getResampledImageUrl(r.image.id)}
             alt=""
             className="absolute inset-0 h-full w-full object-cover object-center"
           />

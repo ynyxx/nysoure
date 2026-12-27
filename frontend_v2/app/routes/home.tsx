@@ -7,7 +7,6 @@ import ResourcesView from "~/components/resources_view.tsx";
 import ResourceSortControl from "~/components/resource_sort_control";
 import { network } from "../network/network";
 import { configFromMatches, useConfig } from "../hook/config";
-import { useRandomCover } from "~/hook/cover";
 import { useLoaderData, useNavigate } from "react-router";
 import { MdOutlineClass, MdOutlineArchive, MdOutlineAccessTime, MdOutlineStorage, MdChevronLeft, MdChevronRight } from "react-icons/md";
 
@@ -164,7 +163,6 @@ function PinnedResourceCard({
   action?: React.ReactNode;
 }) {
   const navigate = useNavigate();
-  const cover = useRandomCover(resource);
 
   return (
     <a
@@ -180,10 +178,10 @@ function PinnedResourceCard({
           "card shadow hover:shadow-md transition-shadow bg-base-100/40 backdrop-blur-xs relative h-52 overflow-hidden"
         }
       >
-        {cover != null && (
+        {resource.image != null && (
           <figure className="absolute inset-0">
             <img
-              src={network.getResampledImageUrl(cover.id)}
+              src={network.getResampledImageUrl(resource.image.id)}
               alt="cover"
               className="w-full h-full object-cover object-top"
             />
