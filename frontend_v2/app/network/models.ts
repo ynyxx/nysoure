@@ -83,6 +83,7 @@ export interface CreateResourceParams {
   article: string;
   images: number[];
   cover_id?: number;
+  cover_ids?: number[];
   gallery: number[];
   gallery_nsfw: number[];
   characters: CharacterParams[];
@@ -137,6 +138,7 @@ export interface Resource {
   release_date?: string;
   tags: Tag[];
   image?: Image;
+  coverImages?: Image[];
   author: User;
 }
 
@@ -159,6 +161,7 @@ export interface ResourceDetails {
   tags: Tag[];
   images: Image[];
   coverId?: number;
+  coverIds?: number[];
   files: RFile[];
   author: User;
   views: number;

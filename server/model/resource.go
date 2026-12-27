@@ -16,6 +16,7 @@ type Resource struct {
 	Article           string
 	Images            []Image `gorm:"many2many:resource_images;"`
 	CoverID           *uint
+	CoverIDs          []uint `gorm:"serializer:json"`
 	Tags              []Tag  `gorm:"many2many:resource_tags;"`
 	Files             []File `gorm:"foreignKey:ResourceID"`
 	UserID            uint
@@ -35,14 +36,15 @@ type Link struct {
 }
 
 type ResourceView struct {
-	ID          uint       `json:"id"`
-	Title       string     `json:"title"`
-	Subtitle    string     `json:"subtitle,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	ReleaseDate *time.Time `json:"release_date,omitempty"`
-	Tags        []TagView  `json:"tags"`
-	Image       *ImageView `json:"image"`
-	Author      UserView   `json:"author"`
+	ID          uint        `json:"id"`
+	Title       string      `json:"title"`
+	Subtitle    string      `json:"subtitle,omitempty"`
+	CreatedAt   time.Time   `json:"created_at"`
+	ReleaseDate *time.Time  `json:"release_date,omitempty"`
+	Tags        []TagView   `json:"tags"`
+	Image       *ImageView  `json:"image"`
+	CoverImages []ImageView `json:"coverImages"`
+	Author      UserView    `json:"author"`
 }
 
 type ResourceStatsView struct {
@@ -64,6 +66,7 @@ type ResourceDetailView struct {
 	Tags              []TagView       `json:"tags"`
 	Images            []ImageView     `json:"images"`
 	CoverID           *uint           `json:"coverId,omitempty"`
+	CoverIDs          []uint          `json:"coverIds"`
 	Files             []FileView      `json:"files"`
 	Author            UserView        `json:"author"`
 	Views             uint            `json:"views"`
@@ -85,26 +88,73 @@ type LowResResourceImageView struct {
 	ImageHeight int    `json:"image_height"`
 }
 
+// ValidCoverCandidateIDs returns the explicitly selected cover candidates that
+// still belong to the resource. Legacy resources with only CoverID set are
+// treated as a single candidate. An empty result means "use the first image".
+func (r *Resource) ValidCoverCandidateIDs() []uint {
+	imageIDs := make(map[uint]struct{}, len(r.Images))
+	for _, img := range r.Images {
+		imageIDs[img.ID] = struct{}{}
+	}
+	if len(r.CoverIDs) > 0 {
+		seen := make(map[uint]struct{}, len(r.CoverIDs))
+		out := make([]uint, 0, len(r.CoverIDs))
+		for _, id := range r.CoverIDs {
+			if _, ok := imageIDs[id]; !ok {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if r.CoverID != nil {
+		if _, ok := imageIDs[*r.CoverID]; ok {
+			return []uint{*r.CoverID}
+		}
+	}
+	return []uint{}
+}
+
+// coverImages returns every valid cover candidate for frontend-side random
+// selection. Legacy single covers are a single candidate, and resources with
+// no explicit cover fall back to their first attached image.
+func (r *Resource) coverImages() []ImageView {
+	candidateIDs := r.ValidCoverCandidateIDs()
+	if len(candidateIDs) == 0 {
+		if len(r.Images) == 0 {
+			return []ImageView{}
+		}
+		return []ImageView{r.Images[0].ToView()}
+	}
+	imagesByID := make(map[uint]Image, len(r.Images))
+	for _, img := range r.Images {
+		imagesByID[img.ID] = img
+	}
+	out := make([]ImageView, 0, len(candidateIDs))
+	for _, id := range candidateIDs {
+		if img, ok := imagesByID[id]; ok {
+			out = append(out, img.ToView())
+		}
+	}
+	return out
+}
+
 func (r *Resource) ToView() ResourceView {
 	tags := make([]TagView, len(r.Tags))
 	for i, tag := range r.Tags {
 		tags[i] = *tag.ToView()
 	}
 
+	covers := r.coverImages()
 	var image *ImageView
-	if r.CoverID != nil {
-		// Use the cover image if specified
-		for _, img := range r.Images {
-			if img.ID == *r.CoverID {
-				v := img.ToView()
-				image = &v
-				break
-			}
-		}
-	}
-	// If no cover is set or cover image not found, use the first image
-	if image == nil && len(r.Images) > 0 {
-		v := r.Images[0].ToView()
+	if len(covers) > 0 {
+		v := covers[0]
 		image = &v
 	}
 
@@ -116,6 +166,7 @@ func (r *Resource) ToView() ResourceView {
 		ReleaseDate: r.ReleaseDate,
 		Tags:        tags,
 		Image:       image,
+		CoverImages: covers,
 		Author:      r.User.ToView(),
 	}
 }
@@ -158,6 +209,7 @@ func (r *Resource) ToDetailView() ResourceDetailView {
 		Tags:              tags,
 		Images:            images,
 		CoverID:           r.CoverID,
+		CoverIDs:          r.ValidCoverCandidateIDs(),
 		Files:             files,
 		Author:            r.User.ToView(),
 		Views:             r.Views,

@@ -59,6 +59,7 @@ export interface ResourceFormData {
   article: string;
   images: number[];
   coverId?: number;
+  coverIds?: number[];
   links: { label: string; url: string }[];
   galleryImages: number[];
   galleryNsfw: number[];
@@ -94,7 +95,11 @@ export default function ResourceForm({
   const [tags, setTags] = useState<Tag[]>(initialData.tags);
   const [article, setArticle] = useState<string>(initialData.article);
   const [images, setImages] = useState<number[]>(initialData.images);
-  const [coverId, setCoverId] = useState<number | undefined>(initialData.coverId);
+  const [coverIds, setCoverIds] = useState<number[]>(() => {
+    const initial = (initialData.coverIds ?? (initialData.coverId ? [initialData.coverId] : []))
+      .filter((id) => initialData.images.includes(id));
+    return [...new Set(initial)];
+  });
   const [links, setLinks] = useState<{ label: string; url: string }[]>(initialData.links);
   const [galleryImages, setGalleryImages] = useState<number[]>(initialData.galleryImages);
   const [galleryNsfw, setGalleryNsfw] = useState<number[]>(initialData.galleryNsfw);
@@ -157,7 +162,7 @@ export default function ResourceForm({
     }
     if (selectedSections.includes("images")) {
       setImages(data.images || []);
-      setCoverId(data.cover_id ?? undefined);
+      setCoverIds(data.cover_id ? [data.cover_id] : []);
     }
     if (selectedSections.includes("characters")) {
       setCharacters(data.characters || []);
@@ -174,7 +179,8 @@ export default function ResourceForm({
       tags,
       article,
       images,
-      cover_id: coverId,
+      cover_ids: coverIds,
+      cover_id: coverIds.length === 1 ? coverIds[0] : undefined,
       links,
       gallery: galleryImages,
       gallery_nsfw: galleryNsfw,
@@ -188,7 +194,7 @@ export default function ResourceForm({
     altTitles,
     article,
     images,
-    coverId,
+    coverIds,
     tags,
     title,
     links,
@@ -241,6 +247,7 @@ export default function ResourceForm({
     }
     setSubmitting(true);
     try {
+      const validCoverIds = coverIds.filter((id) => images.includes(id));
       await onSubmit({
         title,
         altTitles,
@@ -249,7 +256,8 @@ export default function ResourceForm({
         tags,
         article,
         images,
-        coverId,
+        coverId: validCoverIds.length === 1 ? validCoverIds[0] : undefined,
+        coverIds: validCoverIds,
         links,
         galleryImages,
         galleryNsfw,
@@ -551,7 +559,7 @@ export default function ResourceForm({
                 "Images will not be displayed automatically, you need to reference them in the description",
               )}
             </p>
-            <p>{t("You can select a cover image using the radio button in the Cover column")}</p>
+            <p>{t("You can select one or more cover candidates in the Cover column. Multiple selections pick one randomly when displaying; none uses the first image by default")}</p>
           </div>
         </div>
         <div
@@ -593,11 +601,17 @@ export default function ResourceForm({
                     </td>
                     <td>
                       <input
-                        type="radio"
-                        name="cover"
-                        className="radio radio-accent"
-                        checked={coverId === image}
-                        onChange={() => setCoverId(image)}
+                        type="checkbox"
+                        className="checkbox checkbox-accent"
+                        checked={coverIds.includes(image)}
+                        title={t("Cover candidate")}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setCoverIds((prev) => (prev.includes(image) ? prev : [...prev, image]));
+                          } else {
+                            setCoverIds((prev) => prev.filter((id) => id !== image));
+                          }
+                        }}
                       />
                     </td>
                     <td>
@@ -637,9 +651,7 @@ export default function ResourceForm({
                           const newImages = [...images];
                           newImages.splice(index, 1);
                           setImages(newImages);
-                          if (coverId === id) {
-                            setCoverId(undefined);
-                          }
+                          setCoverIds((prev) => prev.filter((coverImageId) => coverImageId !== id));
                           network.deleteImage(id);
                         }}
                       >

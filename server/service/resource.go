@@ -55,6 +55,7 @@ type ResourceParams struct {
 	Article           string            `json:"article"`
 	Images            []uint            `json:"images"`
 	CoverID           *uint             `json:"cover_id"`
+	CoverIDs          []uint            `json:"cover_ids"`
 	Gallery           []uint            `json:"gallery"`
 	GalleryNsfw       []uint            `json:"gallery_nsfw"`
 	Characters        []CharacterParams `json:"characters"`
@@ -78,6 +79,7 @@ var allowedResourceUpdateFields = map[string]struct{}{
 	"article":            {},
 	"images":             {},
 	"cover_id":           {},
+	"cover_ids":          {},
 	"gallery":            {},
 	"gallery_nsfw":       {},
 	"characters":         {},
@@ -147,6 +149,25 @@ func normalizeResourceCoverID(coverID *uint, imageIDs []uint, strict bool) (*uin
 	return coverID, nil
 }
 
+func normalizeResourceCoverIDs(coverIDs []uint, imageIDs []uint) []uint {
+	if len(coverIDs) == 0 {
+		return []uint{}
+	}
+	seen := make(map[uint]struct{}, len(coverIDs))
+	out := make([]uint, 0, len(coverIDs))
+	for _, id := range coverIDs {
+		if !slices.Contains(imageIDs, id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 func CreateResource(c ctx.Context, params *ResourceParams) (uint, error) {
 	if c.UserPermission() < model.PermissionUploader {
 		return 0, model.NewUnAuthorizedError("You have not permission to upload resources")
@@ -207,13 +228,18 @@ func CreateResource(c ctx.Context, params *ResourceParams) (uint, error) {
 		}
 		date = &parsedDate
 	}
-	// Validate CoverID if provided
+	// Validate the legacy single CoverID if provided.
 	var coverID *uint
 	if params.CoverID != nil && *params.CoverID != 0 {
 		if !slices.Contains(params.Images, *params.CoverID) {
 			return 0, model.NewRequestError("Cover ID must be one of the resource images")
 		}
 		coverID = params.CoverID
+	}
+	// CoverIDs holds all selected candidates; one is picked at random per render.
+	coverIDs := normalizeResourceCoverIDs(params.CoverIDs, params.Images)
+	if len(coverIDs) > 0 {
+		coverID = &coverIDs[0]
 	}
 	r := model.Resource{
 		Title:             params.Title,
@@ -223,6 +249,7 @@ func CreateResource(c ctx.Context, params *ResourceParams) (uint, error) {
 		ReleaseDate:       date,
 		Images:            images,
 		CoverID:           coverID,
+		CoverIDs:          coverIDs,
 		Tags:              tags,
 		UserID:            uid,
 		Gallery:           gallery,
@@ -765,6 +792,7 @@ func UpdateResource(c ctx.Context, rid uint, params *ResourceParams, updateField
 	updateArticle := shouldUpdateResourceField(fieldSet, "article")
 	updateImages := shouldUpdateResourceField(fieldSet, "images")
 	updateCover := shouldUpdateResourceField(fieldSet, "cover_id")
+	updateCoverIDs := shouldUpdateResourceField(fieldSet, "cover_ids")
 	updateGallery := shouldUpdateResourceField(fieldSet, "gallery")
 	updateGalleryNsfw := shouldUpdateResourceField(fieldSet, "gallery_nsfw")
 	updateCharacters := shouldUpdateResourceField(fieldSet, "characters")
@@ -794,6 +822,25 @@ func UpdateResource(c ctx.Context, rid uint, params *ResourceParams, updateField
 	coverID, err := normalizeResourceCoverID(coverSource, effectiveImageIDs, updateCover || fieldSet == nil)
 	if err != nil {
 		return err
+	}
+	coverIDs := normalizeResourceCoverIDs(r.CoverIDs, effectiveImageIDs)
+	if updateCoverIDs && (fieldSet != nil || params.CoverIDs != nil) {
+		// The candidate list is authoritative when supplied, including an
+		// explicitly empty list (which clears all covers). A nil slice on a
+		// full update comes from an older client that only knows cover_id.
+		coverIDs = normalizeResourceCoverIDs(params.CoverIDs, effectiveImageIDs)
+		if len(coverIDs) > 0 {
+			coverID = &coverIDs[0]
+		} else {
+			coverID = nil
+		}
+	} else if updateCover {
+		// Backward compatibility for older clients that only know cover_id:
+		// an explicitly supplied single cover replaces the candidate list.
+		coverIDs = []uint{}
+	} else if len(coverIDs) > 0 {
+		// Keep the legacy CoverID column in sync for older consumers.
+		coverID = &coverIDs[0]
 	}
 
 	characters := r.Characters
@@ -845,8 +892,9 @@ func UpdateResource(c ctx.Context, rid uint, params *ResourceParams, updateField
 	if updateReleaseDate {
 		r.ReleaseDate = date
 	}
-	if updateCover || updateImages {
+	if updateCover || updateCoverIDs || updateImages {
 		r.CoverID = coverID
+		r.CoverIDs = coverIDs
 	}
 	if updateGallery || updateImages {
 		r.Gallery = gallery
@@ -1202,26 +1250,36 @@ func fillRatings(resource *model.ResourceDetailView) {
 }
 
 func removeNsfwImages(r *model.ResourceDetailView) {
-	if len(r.GalleryNsfw) == 0 || len(r.Gallery) < len(r.GalleryNsfw) || len(r.Images) < len(r.GalleryNsfw) {
+	if len(r.GalleryNsfw) == 0 {
 		return
 	}
 	nsfwImageIDs := make(map[uint]struct{}, len(r.GalleryNsfw))
 	for _, id := range r.GalleryNsfw {
 		nsfwImageIDs[id] = struct{}{}
 	}
-	newGalleryIDs := make([]uint, 0, len(r.Gallery)-len(r.GalleryNsfw))
+	newGalleryIDs := make([]uint, 0, len(r.Gallery))
 	for _, id := range r.Gallery {
-		if _, ok := nsfwImageIDs[id]; ok {
-			continue
+		if _, masked := nsfwImageIDs[id]; !masked {
+			newGalleryIDs = append(newGalleryIDs, id)
 		}
-		newGalleryIDs = append(newGalleryIDs, id)
 	}
-	newImages := make([]model.ImageView, 0, len(r.Images)-len(r.GalleryNsfw))
+	newImages := make([]model.ImageView, 0, len(r.Images))
 	for _, i := range r.Images {
-		if _, ok := nsfwImageIDs[i.ID]; ok {
-			continue
+		if _, masked := nsfwImageIDs[i.ID]; !masked {
+			newImages = append(newImages, i)
 		}
-		newImages = append(newImages, i)
+	}
+	newCovers := make([]uint, 0, len(r.CoverIDs))
+	for _, id := range r.CoverIDs {
+		if _, masked := nsfwImageIDs[id]; !masked {
+			newCovers = append(newCovers, id)
+		}
+	}
+	r.CoverIDs = newCovers
+	if r.CoverID != nil {
+		if _, masked := nsfwImageIDs[*r.CoverID]; masked {
+			r.CoverID = nil
+		}
 	}
 	r.Images = newImages
 	r.Gallery = newGalleryIDs
