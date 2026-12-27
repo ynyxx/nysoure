@@ -6,7 +6,7 @@ import Badge from "~/components/badge";
 import ResourceSortControl from "~/components/resource_sort_control";
 import showToast from "~/components/toast";
 import { network } from "../network/network";
-import ResourcesView from "~/components/resources_view";
+import ResourcesView, { isReleaseDateSort } from "~/components/resources_view";
 import Markdown from "react-markdown";
 import { MdAdd, MdClose, MdEdit, MdOutlineLink } from "react-icons/md";
 import { configFromMatches, useConfig, canUpload } from "../hook/config";
@@ -134,6 +134,7 @@ export default function TaggedResourcesPage() {
         storageKey={`tagged-${tag?.name ?? tagName}_${order}`}
         loader={(page) => network.getResourcesByTag(tagName, page, order)}
         initialData={order === sort ? firstPageResources : undefined}
+        groupByReleaseMonth={isReleaseDateSort(order)}
       />
     </div>
   );

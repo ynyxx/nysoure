@@ -3,17 +3,30 @@ import { network } from "../network/network.ts";
 import { useNavigate } from "react-router";
 import Badge from "~/components/badge.tsx";
 import React from "react";
-
+import { MdEvent } from "react-icons/md";
 import { useRandomCover } from "~/hook/cover";
+
+function extractReleaseDate(releaseDate?: string): string | null {
+  if (!releaseDate) {
+    return null;
+  }
+  const match = releaseDate.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : null;
+}
 
 export default function ResourceCard({
   resource,
   action,
+  showReleaseDate = false,
 }: {
   resource: Resource;
   action?: React.ReactNode;
+  showReleaseDate?: boolean;
 }) {
   const navigate = useNavigate();
+  const releaseDateText = showReleaseDate
+    ? extractReleaseDate(resource.release_date)
+    : null;
 
   const cover = useRandomCover(resource);
 
@@ -66,15 +79,22 @@ export default function ResourceCard({
             })}
           </p>
           <div className="h-2"></div>
-          <div className="flex items-center">
-            <div className="avatar">
+          <div className="flex items-center gap-2">
+            <div className="avatar shrink-0">
               <div className="w-6 rounded-full">
                 <img src={network.getUserAvatar(resource.author)} />
               </div>
             </div>
-            <div className="w-2"></div>
-            <div className="text-sm">{resource.author.username}</div>
+            <div className="text-sm min-w-0 truncate">
+              {resource.author.username}
+            </div>
             <div className="flex-1"></div>
+            {releaseDateText && (
+              <div className="inline-flex items-center gap-1 text-xs text-base-content/70 shrink-0 whitespace-nowrap">
+                <MdEvent size={14} className="shrink-0" />
+                <span>{releaseDateText}</span>
+              </div>
+            )}
             {action}
           </div>
         </div>
