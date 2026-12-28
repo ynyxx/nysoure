@@ -24,12 +24,24 @@ export const links: Route.LinksFunction = () => [
   },
 ];
 
+// Apply the saved theme before the browser first paints the page.
+const themeInitScript = `(function(){try{var t=localStorage.getItem("theme");if(t){document.documentElement.setAttribute("data-theme",t);}}catch(e){}})();`;
+
+function getInitialTheme() {
+  if (typeof document !== "undefined") {
+    // The head script has already applied the saved theme before hydration.
+    return document.documentElement.getAttribute("data-theme") || "pink";
+  }
+  return "pink";
+}
+
 export function Layout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" data-theme={getInitialTheme()} suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
         <Meta />
         <Links />
       </head>

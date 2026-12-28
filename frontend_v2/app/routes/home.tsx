@@ -3,7 +3,7 @@ import { useTranslation } from "../hook/i18n";
 import { useEffect, useState, useRef } from "react";
 import { RSort } from "~/network/models";
 import type { Resource, Statistics } from "../network/models";
-import ResourcesView from "~/components/resources_view.tsx";
+import ResourcesView, { isReleaseDateSort } from "~/components/resources_view.tsx";
 import ResourceSortControl from "~/components/resource_sort_control";
 import { network } from "../network/network";
 import { configFromMatches, useConfig } from "../hook/config";
@@ -65,6 +65,7 @@ export default function Home() {
         storageKey={`home_page_${order}`}
         loader={(page) => network.getResources(page, order)}
         initialData={order === sort ? firstPageResources : undefined}
+        groupByReleaseMonth={isReleaseDateSort(order)}
       />
     </>
   );

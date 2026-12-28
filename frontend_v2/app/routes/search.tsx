@@ -5,7 +5,7 @@ import { MdSearch } from "react-icons/md";
 import { useTranslation } from "../hook/i18n";
 import { network } from "../network/network";
 import { configFromMatches } from "../hook/config";
-import ResourcesView from "~/components/resources_view";
+import ResourcesView, { isReleaseDateSort } from "~/components/resources_view";
 import ResourceSortControl from "~/components/resource_sort_control";
 import TagSelector from "~/components/tag_selector";
 import DatePicker from "~/components/date_picker";
@@ -341,6 +341,7 @@ export default function SearchPage() {
               })
             }
             initialData={order === sort ? firstPageResults : undefined}
+            groupByReleaseMonth={isReleaseDateSort(order)}
           />
         )}
       </div>

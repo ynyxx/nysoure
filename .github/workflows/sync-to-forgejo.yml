@@ -1,0 +1,62 @@
+name: Sync to Forgejo
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to push to Forgejo (defaults to current branch)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync-to-forgejo:
+    if: github.server_url == 'https://github.com'
+    concurrency:
+      group: sync-to-forgejo-${{ inputs.branch || github.ref_name }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push to Forgejo
+        env:
+          FORGEJO_REPO_URL: ${{ vars.FORGEJO_REPO_URL || 'https://git.nyne.dev/s/nysoure.git' }}
+          FORGEJO_USERNAME: ${{ vars.FORGEJO_USERNAME || 'oauth2' }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          TARGET_BRANCH: ${{ inputs.branch || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${FORGEJO_TOKEN}" ]; then
+            echo "::error::Missing required secret FORGEJO_TOKEN"
+            exit 1
+          fi
+
+          AUTH_HEADER="$(printf '%s:%s' "${FORGEJO_USERNAME}" "${FORGEJO_TOKEN}" | base64 -w 0)"
+          echo "::add-mask::${AUTH_HEADER}"
+
+          if git -c "http.extraheader=Authorization: Basic ${AUTH_HEADER}" \
+            ls-remote --exit-code --heads "${FORGEJO_REPO_URL}" "refs/heads/${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git -c "http.extraheader=Authorization: Basic ${AUTH_HEADER}" \
+              fetch --no-tags "${FORGEJO_REPO_URL}" "refs/heads/${TARGET_BRANCH}"
+            if git merge-base --is-ancestor HEAD FETCH_HEAD; then
+              echo "Forgejo branch '${TARGET_BRANCH}' already contains $(git rev-parse --short HEAD), skipping push."
+              exit 0
+            fi
+          fi
+
+          echo "Pushing branch '${TARGET_BRANCH}' ($(git rev-parse --short HEAD)) to ${FORGEJO_REPO_URL}"
+          git -c "http.extraheader=Authorization: Basic ${AUTH_HEADER}" \
+            push "${FORGEJO_REPO_URL}" "HEAD:refs/heads/${TARGET_BRANCH}"
