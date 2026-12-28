@@ -1,8 +1,10 @@
 name: Sync to Forgejo
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches:
+      - master
+      - main
   workflow_dispatch:
     inputs:
       branch:
@@ -15,18 +17,16 @@ permissions:
 
 jobs:
   sync-to-forgejo:
-    if: >-
-      github.server_url == 'https://github.com' &&
-      (github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true)
+    if: github.server_url == 'https://github.com'
     concurrency:
-      group: sync-to-forgejo-${{ github.event.pull_request.base.ref || inputs.branch || github.ref_name }}
+      group: sync-to-forgejo-${{ inputs.branch || github.ref_name }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout target branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref || inputs.branch || github.ref_name }}
+          ref: ${{ inputs.branch || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -35,7 +35,7 @@ jobs:
           FORGEJO_REPO_URL: ${{ vars.FORGEJO_REPO_URL || 'https://git.nyne.dev/s/nysoure.git' }}
           FORGEJO_USERNAME: ${{ vars.FORGEJO_USERNAME || 'oauth2' }}
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
-          TARGET_BRANCH: ${{ github.event.pull_request.base.ref || inputs.branch || github.ref_name }}
+          TARGET_BRANCH: ${{ inputs.branch || github.ref_name }}
         run: |
           set -euo pipefail
 
@@ -46,6 +46,16 @@ jobs:
 
           AUTH_HEADER="$(printf '%s:%s' "${FORGEJO_USERNAME}" "${FORGEJO_TOKEN}" | base64 -w 0)"
           echo "::add-mask::${AUTH_HEADER}"
+
+          if git -c "http.extraheader=Authorization: Basic ${AUTH_HEADER}" \
+            ls-remote --exit-code --heads "${FORGEJO_REPO_URL}" "refs/heads/${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git -c "http.extraheader=Authorization: Basic ${AUTH_HEADER}" \
+              fetch --no-tags "${FORGEJO_REPO_URL}" "refs/heads/${TARGET_BRANCH}"
+            if git merge-base --is-ancestor HEAD FETCH_HEAD; then
+              echo "Forgejo branch '${TARGET_BRANCH}' already contains $(git rev-parse --short HEAD), skipping push."
+              exit 0
+            fi
+          fi
 
           echo "Pushing branch '${TARGET_BRANCH}' ($(git rev-parse --short HEAD)) to ${FORGEJO_REPO_URL}"
           git -c "http.extraheader=Authorization: Basic ${AUTH_HEADER}" \
